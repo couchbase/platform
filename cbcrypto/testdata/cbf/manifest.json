@@ -1,0 +1,244 @@
+{
+  "description": "Test vectors for the Couchbase Binary File format. See README.md",
+  "invalid": [
+    {
+      "description": "Unsupported version (1)",
+      "error": "invalid_header",
+      "file": "invalid-version.cbf"
+    },
+    {
+      "description": "Header length is one byte longer than the header fields",
+      "error": "invalid_header",
+      "file": "invalid-header-length.cbf"
+    },
+    {
+      "description": "Unknown compression (6)",
+      "error": "invalid_header",
+      "file": "invalid-compression.cbf"
+    },
+    {
+      "description": "Unknown encryption (2)",
+      "error": "invalid_header",
+      "file": "invalid-encryption.cbf"
+    },
+    {
+      "description": "Checksum type 0 (a checksum is mandatory)",
+      "error": "invalid_header",
+      "file": "invalid-checksum-none.cbf"
+    },
+    {
+      "description": "Unknown checksum type (3)",
+      "error": "invalid_header",
+      "file": "invalid-checksum-unknown.cbf"
+    },
+    {
+      "description": "Unknown key derivation (3)",
+      "error": "invalid_header",
+      "file": "invalid-key-derivation.cbf"
+    },
+    {
+      "description": "Password-based key derivation with 0 iterations",
+      "error": "invalid_header",
+      "file": "invalid-zero-iterations.cbf"
+    },
+    {
+      "description": "Salt shorter than the minimum (15 bytes)",
+      "error": "invalid_header",
+      "file": "invalid-short-salt.cbf"
+    },
+    {
+      "description": "Empty key id",
+      "error": "invalid_header",
+      "file": "invalid-empty-key-id.cbf"
+    },
+    {
+      "description": "Salt present when no key derivation is used",
+      "error": "invalid_header",
+      "file": "invalid-salt-without-derivation.cbf"
+    },
+    {
+      "description": "The file ends in the middle of the header",
+      "error": "truncated",
+      "file": "truncated-header.cbf"
+    },
+    {
+      "description": "The file ends in the middle of a chunk",
+      "error": "truncated",
+      "file": "truncated-chunk.cbf"
+    },
+    {
+      "description": "The file ends at a chunk boundary without the end of file marker",
+      "error": "truncated",
+      "file": "missing-end-of-file-marker.cbf"
+    },
+    {
+      "description": "The file ends at a chunk boundary without the end of file marker",
+      "error": "truncated",
+      "file": "missing-end-of-file-marker-encrypted.cbf"
+    },
+    {
+      "description": "A valid chunk follows the end of file marker",
+      "error": "data_after_end_of_file",
+      "file": "data-after-end-of-file-marker.cbf"
+    },
+    {
+      "description": "A chunk encrypted with the correct key and offset follows the end of file marker",
+      "error": "data_after_end_of_file",
+      "file": "data-after-end-of-file-marker-encrypted.cbf"
+    },
+    {
+      "description": "A bit is flipped in the data of the first chunk",
+      "error": "checksum_mismatch",
+      "file": "checksum-mismatch.cbf"
+    },
+    {
+      "description": "Unencrypted chunk too small to contain the checksum",
+      "error": "invalid_chunk",
+      "file": "invalid-chunk-too-small.cbf"
+    },
+    {
+      "description": "A bit is flipped in the tag of the first chunk",
+      "error": "authentication_failed",
+      "file": "tampered-ciphertext.cbf"
+    },
+    {
+      "description": "A bit is flipped in the tag of the end of file marker",
+      "error": "authentication_failed",
+      "file": "tampered-end-of-file-marker.cbf"
+    },
+    {
+      "description": "The compression in the header is changed from None to Snappy (the header is part of the associated data)",
+      "error": "authentication_failed",
+      "file": "tampered-header.cbf"
+    },
+    {
+      "description": "The first two chunks are swapped (the chunk offset is part of the associated data)",
+      "error": "authentication_failed",
+      "file": "tampered-chunk-order.cbf"
+    },
+    {
+      "description": "ZLIB compressed, but the zlib stream is only flushed (Z_SYNC_FLUSH) and not finished before the end of file marker",
+      "error": "invalid_compressed_data",
+      "file": "zlib-stream-incomplete.cbf"
+    },
+    {
+      "description": "ZLIB compressed, but a second zlib stream follows the end of the first one",
+      "error": "invalid_compressed_data",
+      "file": "zlib-data-after-stream-end.cbf"
+    },
+    {
+      "description": "Encrypted with a key which isn't in the manifest",
+      "error": "key_not_found",
+      "file": "missing-key.cbf"
+    }
+  ],
+  "keys": [
+    {
+      "cipher": "AES-256-GCM",
+      "id": "cbf-test-key",
+      "key": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8="
+    },
+    {
+      "cipher": "AES-256-GCM",
+      "id": "password",
+      "key": "Y2JmLXRlc3QtdmVjdG9yLXBhc3N3b3JkLTAxMjM0NTY="
+    }
+  ],
+  "password": "cbf-test-vector-password-0123456",
+  "valid": [
+    {
+      "checksum": "CRC32C",
+      "compression": "None",
+      "content": "{\"vector\":\"unencrypted-crc32c\",\"chunk\":0,\"line\":0}\n{\"vector\":\"unencrypted-crc32c\",\"chunk\":0,\"line\":1}\n{\"vector\":\"unencrypted-crc32c\",\"chunk\":0,\"line\":2}\n{\"vector\":\"unencrypted-crc32c\",\"chunk\":0,\"line\":3}\n{\"vector\":\"unencrypted-crc32c\",\"chunk\":1,\"line\":0}\n{\"vector\":\"unencrypted-crc32c\",\"chunk\":1,\"line\":1}\n{\"vector\":\"unencrypted-crc32c\",\"chunk\":1,\"line\":2}\n{\"vector\":\"unencrypted-crc32c\",\"chunk\":1,\"line\":3}\n{\"vector\":\"unencrypted-crc32c\",\"chunk\":2,\"line\":0}\n{\"vector\":\"unencrypted-crc32c\",\"chunk\":2,\"line\":1}\n{\"vector\":\"unencrypted-crc32c\",\"chunk\":2,\"line\":2}\n{\"vector\":\"unencrypted-crc32c\",\"chunk\":2,\"line\":3}\n",
+      "description": "Unencrypted with CRC32C checksums in multiple chunks",
+      "encrypted": false,
+      "file": "unencrypted-crc32c.cbf"
+    },
+    {
+      "checksum": "CRC32",
+      "compression": "None",
+      "content": "{\"vector\":\"unencrypted-crc32\",\"chunk\":0,\"line\":0}\n{\"vector\":\"unencrypted-crc32\",\"chunk\":0,\"line\":1}\n{\"vector\":\"unencrypted-crc32\",\"chunk\":0,\"line\":2}\n{\"vector\":\"unencrypted-crc32\",\"chunk\":0,\"line\":3}\n{\"vector\":\"unencrypted-crc32\",\"chunk\":1,\"line\":0}\n{\"vector\":\"unencrypted-crc32\",\"chunk\":1,\"line\":1}\n{\"vector\":\"unencrypted-crc32\",\"chunk\":1,\"line\":2}\n{\"vector\":\"unencrypted-crc32\",\"chunk\":1,\"line\":3}\n{\"vector\":\"unencrypted-crc32\",\"chunk\":2,\"line\":0}\n{\"vector\":\"unencrypted-crc32\",\"chunk\":2,\"line\":1}\n{\"vector\":\"unencrypted-crc32\",\"chunk\":2,\"line\":2}\n{\"vector\":\"unencrypted-crc32\",\"chunk\":2,\"line\":3}\n",
+      "description": "Unencrypted with (IEEE) CRC-32 checksums in multiple chunks",
+      "encrypted": false,
+      "file": "unencrypted-crc32.cbf"
+    },
+    {
+      "checksum": "CRC32C",
+      "compression": "Snappy",
+      "content": "{\"vector\":\"unencrypted-crc32c-snappy\",\"chunk\":0,\"line\":0}\n{\"vector\":\"unencrypted-crc32c-snappy\",\"chunk\":0,\"line\":1}\n{\"vector\":\"unencrypted-crc32c-snappy\",\"chunk\":0,\"line\":2}\n{\"vector\":\"unencrypted-crc32c-snappy\",\"chunk\":0,\"line\":3}\n{\"vector\":\"unencrypted-crc32c-snappy\",\"chunk\":1,\"line\":0}\n{\"vector\":\"unencrypted-crc32c-snappy\",\"chunk\":1,\"line\":1}\n{\"vector\":\"unencrypted-crc32c-snappy\",\"chunk\":1,\"line\":2}\n{\"vector\":\"unencrypted-crc32c-snappy\",\"chunk\":1,\"line\":3}\n{\"vector\":\"unencrypted-crc32c-snappy\",\"chunk\":2,\"line\":0}\n{\"vector\":\"unencrypted-crc32c-snappy\",\"chunk\":2,\"line\":1}\n{\"vector\":\"unencrypted-crc32c-snappy\",\"chunk\":2,\"line\":2}\n{\"vector\":\"unencrypted-crc32c-snappy\",\"chunk\":2,\"line\":3}\n",
+      "description": "Unencrypted, Snappy compressed with CRC32C",
+      "encrypted": false,
+      "file": "unencrypted-crc32c-snappy.cbf"
+    },
+    {
+      "checksum": "CRC32",
+      "compression": "ZLIB",
+      "content": "{\"vector\":\"unencrypted-crc32-zlib\",\"chunk\":0,\"line\":0}\n{\"vector\":\"unencrypted-crc32-zlib\",\"chunk\":0,\"line\":1}\n{\"vector\":\"unencrypted-crc32-zlib\",\"chunk\":0,\"line\":2}\n{\"vector\":\"unencrypted-crc32-zlib\",\"chunk\":0,\"line\":3}\n{\"vector\":\"unencrypted-crc32-zlib\",\"chunk\":1,\"line\":0}\n{\"vector\":\"unencrypted-crc32-zlib\",\"chunk\":1,\"line\":1}\n{\"vector\":\"unencrypted-crc32-zlib\",\"chunk\":1,\"line\":2}\n{\"vector\":\"unencrypted-crc32-zlib\",\"chunk\":1,\"line\":3}\n{\"vector\":\"unencrypted-crc32-zlib\",\"chunk\":2,\"line\":0}\n{\"vector\":\"unencrypted-crc32-zlib\",\"chunk\":2,\"line\":1}\n{\"vector\":\"unencrypted-crc32-zlib\",\"chunk\":2,\"line\":2}\n{\"vector\":\"unencrypted-crc32-zlib\",\"chunk\":2,\"line\":3}\n",
+      "description": "Unencrypted, ZLIB compressed with CRC-32",
+      "encrypted": false,
+      "file": "unencrypted-crc32-zlib.cbf"
+    },
+    {
+      "checksum": "CRC32C",
+      "compression": "None",
+      "content": "",
+      "description": "Unencrypted file without any data (the header followed by the end of file marker)",
+      "encrypted": false,
+      "file": "unencrypted-empty.cbf"
+    },
+    {
+      "compression": "None",
+      "content": "{\"vector\":\"encrypted-no-derivation\",\"chunk\":0,\"line\":0}\n{\"vector\":\"encrypted-no-derivation\",\"chunk\":0,\"line\":1}\n{\"vector\":\"encrypted-no-derivation\",\"chunk\":0,\"line\":2}\n{\"vector\":\"encrypted-no-derivation\",\"chunk\":0,\"line\":3}\n{\"vector\":\"encrypted-no-derivation\",\"chunk\":1,\"line\":0}\n{\"vector\":\"encrypted-no-derivation\",\"chunk\":1,\"line\":1}\n{\"vector\":\"encrypted-no-derivation\",\"chunk\":1,\"line\":2}\n{\"vector\":\"encrypted-no-derivation\",\"chunk\":1,\"line\":3}\n{\"vector\":\"encrypted-no-derivation\",\"chunk\":2,\"line\":0}\n{\"vector\":\"encrypted-no-derivation\",\"chunk\":2,\"line\":1}\n{\"vector\":\"encrypted-no-derivation\",\"chunk\":2,\"line\":2}\n{\"vector\":\"encrypted-no-derivation\",\"chunk\":2,\"line\":3}\n",
+      "description": "Encrypted using the key as-is",
+      "encrypted": true,
+      "file": "encrypted-no-derivation.cbf",
+      "key_derivation": "NoDerivation",
+      "key_id": "cbf-test-key"
+    },
+    {
+      "compression": "None",
+      "content": "{\"vector\":\"encrypted-key-based\",\"chunk\":0,\"line\":0}\n{\"vector\":\"encrypted-key-based\",\"chunk\":0,\"line\":1}\n{\"vector\":\"encrypted-key-based\",\"chunk\":0,\"line\":2}\n{\"vector\":\"encrypted-key-based\",\"chunk\":0,\"line\":3}\n{\"vector\":\"encrypted-key-based\",\"chunk\":1,\"line\":0}\n{\"vector\":\"encrypted-key-based\",\"chunk\":1,\"line\":1}\n{\"vector\":\"encrypted-key-based\",\"chunk\":1,\"line\":2}\n{\"vector\":\"encrypted-key-based\",\"chunk\":1,\"line\":3}\n{\"vector\":\"encrypted-key-based\",\"chunk\":2,\"line\":0}\n{\"vector\":\"encrypted-key-based\",\"chunk\":2,\"line\":1}\n{\"vector\":\"encrypted-key-based\",\"chunk\":2,\"line\":2}\n{\"vector\":\"encrypted-key-based\",\"chunk\":2,\"line\":3}\n",
+      "description": "Encrypted using a key derived with KBKDF",
+      "encrypted": true,
+      "file": "encrypted-key-based.cbf",
+      "key_derivation": "KeyBased",
+      "key_id": "cbf-test-key"
+    },
+    {
+      "compression": "None",
+      "content": "{\"vector\":\"encrypted-password\",\"chunk\":0,\"line\":0}\n{\"vector\":\"encrypted-password\",\"chunk\":0,\"line\":1}\n{\"vector\":\"encrypted-password\",\"chunk\":0,\"line\":2}\n{\"vector\":\"encrypted-password\",\"chunk\":0,\"line\":3}\n{\"vector\":\"encrypted-password\",\"chunk\":1,\"line\":0}\n{\"vector\":\"encrypted-password\",\"chunk\":1,\"line\":1}\n{\"vector\":\"encrypted-password\",\"chunk\":1,\"line\":2}\n{\"vector\":\"encrypted-password\",\"chunk\":1,\"line\":3}\n",
+      "description": "Encrypted using a key derived from a password with PBKDF2",
+      "encrypted": true,
+      "file": "encrypted-password.cbf",
+      "key_derivation": "PasswordBased",
+      "key_id": "password"
+    },
+    {
+      "compression": "Snappy",
+      "content": "{\"vector\":\"encrypted-key-based-snappy\",\"chunk\":0,\"line\":0}\n{\"vector\":\"encrypted-key-based-snappy\",\"chunk\":0,\"line\":1}\n{\"vector\":\"encrypted-key-based-snappy\",\"chunk\":0,\"line\":2}\n{\"vector\":\"encrypted-key-based-snappy\",\"chunk\":0,\"line\":3}\n{\"vector\":\"encrypted-key-based-snappy\",\"chunk\":1,\"line\":0}\n{\"vector\":\"encrypted-key-based-snappy\",\"chunk\":1,\"line\":1}\n{\"vector\":\"encrypted-key-based-snappy\",\"chunk\":1,\"line\":2}\n{\"vector\":\"encrypted-key-based-snappy\",\"chunk\":1,\"line\":3}\n{\"vector\":\"encrypted-key-based-snappy\",\"chunk\":2,\"line\":0}\n{\"vector\":\"encrypted-key-based-snappy\",\"chunk\":2,\"line\":1}\n{\"vector\":\"encrypted-key-based-snappy\",\"chunk\":2,\"line\":2}\n{\"vector\":\"encrypted-key-based-snappy\",\"chunk\":2,\"line\":3}\n",
+      "description": "Encrypted and Snappy compressed",
+      "encrypted": true,
+      "file": "encrypted-key-based-snappy.cbf",
+      "key_derivation": "KeyBased",
+      "key_id": "cbf-test-key"
+    },
+    {
+      "compression": "ZLIB",
+      "content": "{\"vector\":\"encrypted-key-based-zlib\",\"chunk\":0,\"line\":0}\n{\"vector\":\"encrypted-key-based-zlib\",\"chunk\":0,\"line\":1}\n{\"vector\":\"encrypted-key-based-zlib\",\"chunk\":0,\"line\":2}\n{\"vector\":\"encrypted-key-based-zlib\",\"chunk\":0,\"line\":3}\n{\"vector\":\"encrypted-key-based-zlib\",\"chunk\":1,\"line\":0}\n{\"vector\":\"encrypted-key-based-zlib\",\"chunk\":1,\"line\":1}\n{\"vector\":\"encrypted-key-based-zlib\",\"chunk\":1,\"line\":2}\n{\"vector\":\"encrypted-key-based-zlib\",\"chunk\":1,\"line\":3}\n{\"vector\":\"encrypted-key-based-zlib\",\"chunk\":2,\"line\":0}\n{\"vector\":\"encrypted-key-based-zlib\",\"chunk\":2,\"line\":1}\n{\"vector\":\"encrypted-key-based-zlib\",\"chunk\":2,\"line\":2}\n{\"vector\":\"encrypted-key-based-zlib\",\"chunk\":2,\"line\":3}\n",
+      "description": "Encrypted and ZLIB compressed",
+      "encrypted": true,
+      "file": "encrypted-key-based-zlib.cbf",
+      "key_derivation": "KeyBased",
+      "key_id": "cbf-test-key"
+    },
+    {
+      "compression": "None",
+      "content": "",
+      "description": "Encrypted file without any data (the header followed by the end of file marker)",
+      "encrypted": true,
+      "file": "encrypted-empty.cbf",
+      "key_derivation": "KeyBased",
+      "key_id": "cbf-test-key"
+    }
+  ]
+}

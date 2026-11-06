@@ -44,6 +44,7 @@ target_link_libraries(cbcrypto
 cb_add_test_executable(cbcrypto_unit_test
         binary_file_test.cc
         cbcrypto_test.cc
+        cbf_test_vectors_test.cc
         digest_test.cc
         file_utilities_test.cc
         fileio_test.cc

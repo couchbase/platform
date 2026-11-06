@@ -263,3 +263,11 @@ it may have been replaced by a version using a newer key.
 On Windows a file can't be renamed over while another process has it
 open (unless it was opened with delete sharing), so the writer should
 retry the rename if it fails.
+
+## Test vectors
+
+The directory [testdata/cbf](testdata/cbf/README.md) contains valid and
+invalid files with a manifest describing the expected content or error
+for each file. Other implementations should verify that they can read
+all of the valid files and reject all of the invalid files, and that
+`cbcat` can read the files they write.
