@@ -404,6 +404,122 @@ protected:
     std::unique_ptr<SymmetricCipher> cipher;
 };
 
+/**
+ * The BinaryFileChunkWriter writes the data as chunks in the Couchbase
+ * Binary File format. If a cipher is provided the chunks are encrypted,
+ * otherwise each chunk contains the data followed by the checksum
+ * specified in the header.
+ */
+class BinaryFileChunkWriter : public StackedWriter {
+public:
+    BinaryFileChunkWriter(const BinaryFileHeader& header,
+                          std::unique_ptr<SymmetricCipher> cipher,
+                          std::unique_ptr<FileWriter> underlying)
+        : StackedWriter(std::move(underlying)),
+          checksum(header.get_checksum()),
+          associated_data(header.encode() + std::string(sizeof(uint64_t), 0)),
+          cipher(std::move(cipher)) {
+    }
+
+    bool is_encrypted() const override {
+        return cipher != nullptr;
+    }
+
+    /**
+     * Write the end of file marker (a chunk without any data) and close
+     * the file. The marker is only written by an explicit close (and not
+     * if a previous write failed), so that a file which isn't cleanly
+     * closed is detected as truncated by the reader.
+     */
+    void close() override {
+        if (!closed) {
+            closed = true;
+            flush();
+            if (!failed) {
+                encode_chunk({});
+            }
+        }
+        underlying->close();
+    }
+
+protected:
+    void write_chunk_size(std::size_t size) {
+        uint32_t value = htonl(gsl::narrow<uint32_t>(size));
+        underlying->write(std::string_view{
+                reinterpret_cast<const char*>(&value), sizeof(value)});
+    }
+
+    void do_write(std::string_view data) override {
+        if (closed) {
+            throw std::logic_error(
+                    "BinaryFileChunkWriter: Write after the file is closed");
+        }
+        try {
+            encode_chunk(data);
+        } catch (const std::exception&) {
+            failed = true;
+            throw;
+        }
+    }
+
+    /** Write the provided data as a single chunk */
+    void encode_chunk(std::string_view data) {
+        if (cipher) {
+            const uint64_t offset = htonll(underlying->size());
+            std::memcpy(associated_data.data() + associated_data.size() -
+                                sizeof(offset),
+                        &offset,
+                        sizeof(offset));
+            const auto encrypted = cipher->encrypt(data, associated_data);
+            write_chunk_size(encrypted.size());
+            underlying->write(encrypted);
+            return;
+        }
+
+        const uint32_t crc = htonl(calculate_checksum(checksum, data));
+        write_chunk_size(data.size() + sizeof(crc));
+        underlying->write(data);
+        underlying->write(std::string_view{reinterpret_cast<const char*>(&crc),
+                                           sizeof(crc)});
+    }
+
+    const Checksum checksum;
+    /** The encoded file header followed by space for the chunk offset */
+    std::string associated_data;
+    std::unique_ptr<SymmetricCipher> cipher;
+    /** Set when the end of file marker is written */
+    bool closed = false;
+    /** Set if writing a chunk failed (the file is incomplete) */
+    bool failed = false;
+};
+
+/**
+ * Stack the writer needed to compress the data on top of the provided
+ * writer
+ *
+ * @param writer The writer to write the compressed data to
+ * @param compression The compression to use (must not be GZIP)
+ * @return The writer to write the uncompressed data to
+ */
+static std::unique_ptr<FileWriter> add_compression(
+        std::unique_ptr<FileWriter> writer, Compression compression) {
+    switch (compression) {
+    case Compression::None:
+        return writer;
+    case Compression::GZIP:
+        folly::assume_unreachable();
+    case Compression::ZLIB:
+        return std::make_unique<ZLibStreamingWriter>(std::move(writer));
+    case Compression::Snappy:
+        return std::make_unique<SnappyStreamingWriter>(std::move(writer));
+    case Compression::ZSTD:
+    case Compression::BZIP2:
+        break;
+    }
+    throw std::runtime_error(fmt::format(
+            "FileWriter: Unsupported compression: {}", compression));
+}
+
 std::unique_ptr<FileWriter> FileWriter::create(
         const SharedKeyDerivationKey& kdk,
         std::filesystem::path path,
@@ -447,25 +563,39 @@ std::unique_ptr<FileWriter> FileWriter::wrap_with_encryption(
     // time to build up the stack of writers
 
     ret = std::make_unique<EncryptedWriter>(kdk, header, std::move(ret));
+    ret = add_compression(std::move(ret), compression);
 
-    switch (compression) {
-    case Compression::None:
-        break;
-    case Compression::GZIP:
-        folly::assume_unreachable();
-    case Compression::ZLIB:
-        ret = std::make_unique<ZLibStreamingWriter>(std::move(ret));
-        break;
-    case Compression::Snappy:
-        ret = std::make_unique<SnappyStreamingWriter>(std::move(ret));
-        break;
-    case Compression::ZSTD:
-    case Compression::BZIP2:
-        throw std::runtime_error(
-                fmt::format("FileWriter::wrap_with_encryption(): "
-                            "Unsupported compression: {}",
-                            compression));
+    if (buffer_size != 0) {
+        ret = std::make_unique<BufferedWriter>(std::move(ret), buffer_size);
     }
+    return ret;
+}
+
+std::unique_ptr<FileWriter> FileWriter::create_binary_file(
+        const SharedKeyDerivationKey& kdk,
+        std::filesystem::path path,
+        size_t buffer_size,
+        Compression compression,
+        Checksum checksum) {
+    // GZIP framing is not used for the chunks, map to ZLIB
+    if (compression == Compression::GZIP) {
+        compression = Compression::ZLIB;
+    }
+
+    const bool encrypted = kdk && kdk->cipher != Cipher::None;
+    const auto header = encrypted ? BinaryFileHeader(compression, *kdk)
+                                  : BinaryFileHeader(compression, checksum);
+    std::unique_ptr<SymmetricCipher> cipher;
+    if (encrypted) {
+        cipher = SymmetricCipher::create(kdk->cipher, header.derive_key(*kdk));
+    }
+
+    std::unique_ptr<FileWriter> ret =
+            std::make_unique<FileWriterImpl>(std::move(path));
+    ret->write(header.encode());
+    ret = std::make_unique<BinaryFileChunkWriter>(
+            header, std::move(cipher), std::move(ret));
+    ret = add_compression(std::move(ret), compression);
 
     if (buffer_size != 0) {
         ret = std::make_unique<BufferedWriter>(std::move(ret), buffer_size);

@@ -48,6 +48,14 @@ std::unordered_set<std::string> findDeksInUse(
  * @param unencrypted_extension The extension to use for unencrypted files
  * @param compression true if the rewritten files should be compressed (gzip
  *                         for plain files, zlib for encrypted files)
+ *
+ * Files with the extension .cbf (Couchbase Binary File) keep their name
+ * and compression, and are rewritten in the same format (encrypted with
+ * derivation_key, or unencrypted if derivation_key is empty). A .cbf
+ * file which is incomplete (truncated anywhere, including within the
+ * header, or missing the end of file marker), or which doesn't start with
+ * the Couchbase Binary File magic, is reported through the error callback
+ * and left unchanged.
  */
 void maybeRewriteFiles(
         const std::filesystem::path& directory,

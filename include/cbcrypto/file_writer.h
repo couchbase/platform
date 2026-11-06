@@ -8,6 +8,7 @@
  *   the file licenses/APL2.txt.
  */
 #pragma once
+#include <cbcrypto/binary_file_header.h>
 #include <cbcrypto/common.h>
 #include <cbcrypto/encrypted_file_header.h>
 #include <platform/byte_literals.h>
@@ -62,6 +63,31 @@ public:
             size_t buffer_size = 0,
             Compression compression = Compression::None);
 
+    /**
+     * Create a new instance of the FileWriter which writes the file in the
+     * Couchbase Binary File format (see BinaryFileFormat.md). Unlike
+     * create() the file format is the same whether or not the file is
+     * encrypted.
+     *
+     * @param kdk The key to use to write the file. If no key is present
+     *            (or the key uses Cipher::None) the chunks are written
+     *            unencrypted
+     * @param path The name of the file to write
+     * @param buffer_size The size of the buffer used to buffer data in
+     *                    memory before it is written as a chunk. Use 0 to
+     *                    disable buffering, in which case every write
+     *                    becomes its own chunk
+     * @param compression The compression to use (GZIP is mapped to ZLIB)
+     * @param checksum The checksum to use for unencrypted chunks
+     * @return A new FileWriter instance
+     */
+    static std::unique_ptr<FileWriter> create_binary_file(
+            const SharedKeyDerivationKey& kdk,
+            std::filesystem::path path,
+            size_t buffer_size = 8_KiB,
+            Compression compression = Compression::None,
+            Checksum checksum = Checksum::CRC32C);
+
     /// Is the file being read encrypted or not
     [[nodiscard]] virtual bool is_encrypted() const = 0;
 
@@ -90,7 +116,10 @@ public:
      *
      * close() must be called to know that the file is complete and
      * durable. A writer destroyed without being closed tries to complete
-     * the file, but any errors are ignored.
+     * the file, but any errors are ignored. The exception is a Couchbase
+     * Binary File, where the end of file marker is only written by
+     * close() (a file which isn't closed is detected as truncated by the
+     * reader).
      *
      * @throws std::runtime_error if an error occurs
      */

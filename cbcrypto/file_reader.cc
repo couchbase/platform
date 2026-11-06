@@ -10,6 +10,7 @@
 
 #include "encrypted_file_associated_data.h"
 
+#include <cbcrypto/binary_file_header.h>
 #include <cbcrypto/common.h>
 #include <cbcrypto/encrypted_file_header.h>
 #include <cbcrypto/file_reader.h>
@@ -220,37 +221,29 @@ protected:
     static constexpr std::size_t ChunkSize = 8192;
 };
 
-class EncryptedFileReader : public FileReader {
+/**
+ * The ChunkedFileReader reads the chunks (a four byte length in network
+ * byte order followed by the chunk data) following the file header in the
+ * Couchbase Encrypted File and Couchbase Binary File formats. Subclasses
+ * decode the chunk data.
+ */
+class ChunkedFileReader : public FileReader {
 public:
-    EncryptedFileReader(const KeyDerivationKey& kdk,
-                        const EncryptedFileHeader& header_,
-                        std::unique_ptr<FileStreamReader> underlying)
-        : header(header_),
-          associated_data(header),
-          offset(sizeof(EncryptedFileHeader)),
-          cipher(SymmetricCipher::create(kdk.cipher, header.derive_key(kdk))),
-          file(std::move(underlying)) {
-        std::array<uint8_t, sizeof(EncryptedFileHeader)> buffer;
+    ChunkedFileReader(std::unique_ptr<FileStreamReader> underlying,
+                      std::size_t header_size)
+        : offset(header_size), file(std::move(underlying)) {
+        std::string buffer(header_size, '\0');
         const auto nr = file->read(buffer);
         if (nr != buffer.size()) {
             throw std::system_error(
                     errno,
                     std::system_category(),
-                    fmt::format("EncryptedFileReader: Partial read when trying "
-                                "to read encryption header: read:{} eof:{}",
+                    fmt::format("ChunkedFileReader: Partial read when trying "
+                                "to read file header: read:{} eof:{}",
                                 nr,
                                 file->eof()));
         }
         current_chunk = folly::IOBuf::createSeparate(1024);
-    }
-
-    [[nodiscard]] bool is_encrypted() const override {
-        return true;
-    }
-
-    [[nodiscard]] std::optional<EncryptedFileHeader> get_encryption_header()
-            override {
-        return header;
     }
 
     void set_max_allowed_chunk_size(std::size_t limit) override {
@@ -272,10 +265,10 @@ public:
     }
 
     std::string nextChunk() override {
-        if (eof()) {
-            return {};
-        }
-        if (current_chunk->length() == 0) {
+        // A chunk may decode to no data (the end of file marker in a
+        // Couchbase Binary File), so keep reading until there is data or
+        // the end of the file is reached
+        while (current_chunk->length() == 0 && !file->eof()) {
             do_read();
         }
 
@@ -286,22 +279,43 @@ public:
     }
 
 protected:
-    /// Get the next chunk of data and decrypt it. See the Chunk section
-    /// in EncryptedFileFormat.md for a description of the chunk layout
+    /**
+     * Decode the data in a chunk
+     *
+     * @param chunk The chunk data (without the length field)
+     * @param chunk_offset The file offset of the chunk's length field
+     * @return The decoded data
+     * @throws std::runtime_error if the chunk can't be decoded
+     */
+    virtual std::string decode(std::string chunk, std::size_t chunk_offset) = 0;
+
+    /**
+     * Called when the end of the file is reached (at a chunk boundary)
+     *
+     * @throws std::underflow_error if the file isn't complete
+     */
+    virtual void end_of_file() {
+    }
+
+    /**
+     * Get the next chunk of data and decode it. See the Chunk section
+     * in EncryptedFileFormat.md and BinaryFileFormat.md for a description
+     * of the chunk layout
+     */
     void do_read() {
         uint32_t chunk_size;
         auto nr = file->read(&chunk_size, sizeof(uint32_t));
         if (nr == 0) {
+            end_of_file();
             return;
         }
         if (nr != sizeof(uint32_t)) {
-            throw std::underflow_error(
-                    "EncryptedFileReader: Missing Chunk size");
+            throw std::underflow_error("ChunkedFileReader: Missing Chunk size");
         }
         chunk_size = ntohl(chunk_size);
         if (static_cast<std::size_t>(chunk_size) > max_allowed_chunk_size) {
             throw std::runtime_error(
-                    fmt::format("EncryptedFileReader: Chunk size ({}) exceeds "
+                    fmt::format("ChunkedFileReader: Chunk size ({}) exceeds "
                                 "the maximum allowed chunk size ({})",
                                 chunk_size,
                                 max_allowed_chunk_size));
@@ -310,12 +324,10 @@ protected:
         std::string buffer;
         buffer.resize(chunk_size);
         if (file->read(buffer) != buffer.size()) {
-            throw std::underflow_error(
-                    "EncryptedFileReader: Missing Chunk data");
+            throw std::underflow_error("ChunkedFileReader: Missing Chunk data");
         }
 
-        associated_data.set_offset(offset);
-        auto decrypted = cipher->decrypt(buffer, associated_data);
+        auto decrypted = decode(std::move(buffer), offset);
         offset += chunk_size + sizeof(uint32_t);
         if (current_chunk->tailroom() < decrypted.size()) {
             current_chunk->reserve(0, decrypted.size());
@@ -327,13 +339,139 @@ protected:
         current_chunk->append(decrypted.size());
     }
 
-    EncryptedFileHeader header;
-    EncryptedFileAssociatedData associated_data;
     std::size_t offset;
-    std::unique_ptr<SymmetricCipher> cipher;
     std::unique_ptr<FileStreamReader> file;
     std::unique_ptr<folly::IOBuf> current_chunk;
     std::size_t max_allowed_chunk_size = default_max_allowed_chunk_size;
+};
+
+/** Reader for the chunks in a Couchbase Encrypted File */
+class EncryptedFileReader : public ChunkedFileReader {
+public:
+    EncryptedFileReader(const KeyDerivationKey& kdk,
+                        const EncryptedFileHeader& header_,
+                        std::unique_ptr<FileStreamReader> underlying)
+        : ChunkedFileReader(std::move(underlying), sizeof(EncryptedFileHeader)),
+          header(header_),
+          associated_data(header),
+          cipher(SymmetricCipher::create(kdk.cipher, header.derive_key(kdk))) {
+    }
+
+    [[nodiscard]] bool is_encrypted() const override {
+        return true;
+    }
+
+    [[nodiscard]] std::optional<EncryptedFileHeader> get_encryption_header()
+            override {
+        return header;
+    }
+
+protected:
+    std::string decode(std::string chunk, std::size_t chunk_offset) override {
+        associated_data.set_offset(chunk_offset);
+        return cipher->decrypt(chunk, associated_data);
+    }
+
+    EncryptedFileHeader header;
+    EncryptedFileAssociatedData associated_data;
+    std::unique_ptr<SymmetricCipher> cipher;
+};
+
+/**
+ * Reader for the chunks in a Couchbase Binary File. If a cipher is provided
+ * the chunks are decrypted, otherwise the checksum in each chunk is verified
+ */
+class BinaryFileReader : public ChunkedFileReader {
+public:
+    BinaryFileReader(const BinaryFileHeader& header_,
+                     std::unique_ptr<SymmetricCipher> cipher_,
+                     std::unique_ptr<FileStreamReader> underlying)
+        : ChunkedFileReader(std::move(underlying), header_.encode().size()),
+          header(header_),
+          associated_data(header.encode() +
+                          std::string(sizeof(uint64_t), '\0')),
+          cipher(std::move(cipher_)) {
+        Expects(header.is_encrypted() == (cipher != nullptr));
+    }
+
+    [[nodiscard]] bool is_encrypted() const override {
+        return header.is_encrypted();
+    }
+
+    [[nodiscard]] std::optional<EncryptedFileHeader> get_encryption_header()
+            override {
+        return std::nullopt;
+    }
+
+    [[nodiscard]] std::optional<BinaryFileHeader> get_binary_file_header()
+            override {
+        return header;
+    }
+
+protected:
+    std::string decode(std::string chunk, std::size_t chunk_offset) override {
+        if (complete) {
+            throw std::runtime_error(fmt::format(
+                    "BinaryFileReader: Data at offset {} after the end of "
+                    "file marker",
+                    chunk_offset));
+        }
+        auto data = decode_chunk(std::move(chunk), chunk_offset);
+        // Writers never write a chunk without data except for the end of
+        // file marker
+        complete = data.empty();
+        return data;
+    }
+
+    void end_of_file() override {
+        if (!complete) {
+            throw std::underflow_error(
+                    "BinaryFileReader: Missing end of file marker");
+        }
+    }
+
+    /** Verify and decode the data in a single chunk */
+    std::string decode_chunk(std::string chunk, std::size_t chunk_offset) {
+        if (cipher) {
+            const uint64_t value = htonll(chunk_offset);
+            std::memcpy(associated_data.data() + associated_data.size() -
+                                sizeof(value),
+                        &value,
+                        sizeof(value));
+            return cipher->decrypt(chunk, associated_data);
+        }
+
+        uint32_t stored;
+        if (chunk.size() < sizeof(stored)) {
+            throw std::runtime_error(fmt::format(
+                    "BinaryFileReader: Chunk at offset {} is too small to "
+                    "contain a checksum",
+                    chunk_offset));
+        }
+        std::memcpy(&stored,
+                    chunk.data() + chunk.size() - sizeof(stored),
+                    sizeof(stored));
+        chunk.resize(chunk.size() - sizeof(stored));
+        const auto calculated =
+                calculate_checksum(header.get_checksum(), chunk);
+        if (ntohl(stored) != calculated) {
+            throw std::runtime_error(fmt::format(
+                    "BinaryFileReader: {} mismatch for chunk at offset {}: "
+                    "stored:{:#010x} calculated:{:#010x}",
+                    header.get_checksum(),
+                    chunk_offset,
+                    ntohl(stored),
+                    calculated));
+        }
+        return chunk;
+    }
+
+    BinaryFileHeader header;
+    /** The encoded file header followed by space for the chunk offset */
+    std::string associated_data;
+    std::unique_ptr<SymmetricCipher> cipher;
+    /** Set when the end of file marker is read */
+    bool complete = false;
 };
 
 class SnappyInflateReader : public FileReader {
@@ -348,6 +486,11 @@ public:
     [[nodiscard]] std::optional<EncryptedFileHeader> get_encryption_header()
             override {
         return underlying->get_encryption_header();
+    }
+
+    [[nodiscard]] std::optional<BinaryFileHeader> get_binary_file_header()
+            override {
+        return underlying->get_binary_file_header();
     }
 
     void set_max_allowed_chunk_size(std::size_t limit) override {
@@ -406,8 +549,18 @@ protected:
 
 class ZlibInflateReader : public FileReader {
 public:
-    ZlibInflateReader(std::unique_ptr<FileReader> underlying)
-        : underlying(std::move(underlying)) {
+    /**
+     * @param underlying The reader to read the compressed data from
+     * @param require_complete_stream Fail if the end of the file is
+     *        reached before the end of the zlib stream, or if there is
+     *        data following the end of the zlib stream (used for the
+     *        Couchbase Binary File format where the end of the file is
+     *        known to be the end of the data written)
+     */
+    ZlibInflateReader(std::unique_ptr<FileReader> underlying,
+                      bool require_complete_stream = false)
+        : underlying(std::move(underlying)),
+          require_complete_stream(require_complete_stream) {
         std::memset(&zstream, 0, sizeof(zstream));
         if (inflateInit(&zstream) != Z_OK) {
             throw std::runtime_error("Failed to initialize zlib");
@@ -422,6 +575,11 @@ public:
     [[nodiscard]] std::optional<EncryptedFileHeader> get_encryption_header()
             override {
         return underlying->get_encryption_header();
+    }
+
+    [[nodiscard]] std::optional<BinaryFileHeader> get_binary_file_header()
+            override {
+        return underlying->get_binary_file_header();
     }
 
     void set_max_allowed_chunk_size(std::size_t limit) override {
@@ -442,12 +600,14 @@ public:
         do {
             auto chunk = underlying->nextChunk();
             if (chunk.empty()) {
+                check_stream_complete();
                 return {};
             }
 
             zstream.avail_in = gsl::narrow_cast<uInt>(chunk.size());
             zstream.next_in =
                     reinterpret_cast<Bytef*>(const_cast<char*>(chunk.data()));
+            check_not_after_stream_end();
 
             do {
                 zstream.avail_out = gsl::narrow_cast<uInt>(buffer.size());
@@ -466,6 +626,10 @@ public:
                 auto nbytes = buffer.size() - zstream.avail_out;
                 ret.append(reinterpret_cast<const char*>(buffer.data()),
                            nbytes);
+                if (rc == Z_STREAM_END) {
+                    stream_end = true;
+                    check_not_after_stream_end();
+                }
             } while (zstream.avail_out == 0);
         } while (ret.empty());
         return ret;
@@ -500,7 +664,39 @@ protected:
         return nbytes;
     }
 
+    /**
+     * Called when the end of the file is reached
+     *
+     * @throws std::runtime_error if a complete stream is required and the
+     *         end of the zlib stream wasn't reached
+     */
+    void check_stream_complete() const {
+        if (require_complete_stream && !stream_end) {
+            throw std::runtime_error(
+                    "ZlibInflateReader: The file ends before the end of the "
+                    "zlib stream");
+        }
+    }
+
+    /**
+     * Check that there is no input left for zlib after the end of the
+     * zlib stream
+     *
+     * @throws std::runtime_error if a complete stream is required and there
+     *         is data following the end of the zlib stream
+     */
+    void check_not_after_stream_end() const {
+        if (require_complete_stream && stream_end && zstream.avail_in != 0) {
+            throw std::runtime_error(
+                    "ZlibInflateReader: Data after the end of the zlib "
+                    "stream");
+        }
+    }
+
     std::unique_ptr<FileReader> underlying;
+    const bool require_complete_stream;
+    /** Set when inflate() reports the end of the zlib stream */
+    bool stream_end = false;
     z_stream zstream;
     std::vector<uint8_t> buffer;
     std::string current_chunk;
@@ -549,63 +745,108 @@ std::unique_ptr<FileReader> FileReader::create(
     }
 
     unique_file_stream_ptr file_stream(fp);
-    bool encrypted = false;
-    SharedKeyDerivationKey kdk;
+
+    auto lookup_key = [&path, &key_lookup_function](std::string_view id) {
+        auto kdk = key_lookup_function(id);
+        if (!kdk) {
+            throw KeyNotFoundError(
+                    fmt::format("FileReader::create({}): Missing key {}",
+                                path.string(),
+                                id),
+                    std::string(id));
+        }
+        return kdk;
+    };
+
+    // Read enough of the file to detect the file format. Note that a
+    // Couchbase Binary File may be smaller than the Couchbase Encrypted
+    // File header
+    std::string buffer(sizeof(EncryptedFileHeader), '\0');
+    buffer.resize(fread(buffer.data(), 1, buffer.size(), fp));
+
+    std::unique_ptr<FileReader> reader;
     Compression compression = Compression::None;
-
-    std::vector<uint8_t> buffer(sizeof(EncryptedFileHeader));
-    const EncryptedFileHeader* header =
-            reinterpret_cast<EncryptedFileHeader*>(buffer.data());
-    auto nr = fread(buffer.data(), sizeof(EncryptedFileHeader), 1, fp);
-
-    if (nr == 1) {
-        if (header->is_encrypted()) {
-            if (!header->is_supported()) {
-                throw std::runtime_error(fmt::format(
-                        "FileReader::create({}): File format not supported",
+    const bool binary_file = BinaryFileHeader::has_magic(buffer);
+    if (binary_file) {
+        const auto header_length = BinaryFileHeader::get_header_length(buffer);
+        if (buffer.size() < header_length) {
+            // The header is longer than what was read above. Read it again
+            // from the start of the file (rewind() also clears the EOF and
+            // error state left by the read above if the file is shorter
+            // than what it tried to read)
+            rewind(fp);
+            buffer.resize(header_length);
+            buffer.resize(fread(buffer.data(), 1, buffer.size(), fp));
+            if (buffer.size() != header_length) {
+                throw std::underflow_error(fmt::format(
+                        "FileReader::create({}): Partial Couchbase Binary "
+                        "File header",
                         path.string()));
             }
-            kdk = key_lookup_function(header->get_id());
-            if (!kdk) {
-                throw KeyNotFoundError(
-                        fmt::format("FileReader::create({}): Missing key {}",
-                                    path.string(),
-                                    header->get_id()),
-                        std::string(header->get_id()));
-            }
-            compression = header->get_compression();
-            encrypted = true;
         }
-    }
-
-    if (encrypted) {
-        auto enc_file_reader = std::make_unique<EncryptedFileReader>(
+        const auto header = BinaryFileHeader::parse(
+                std::string_view{buffer}.substr(0, header_length));
+        std::unique_ptr<SymmetricCipher> cipher;
+        if (header.is_encrypted()) {
+            auto kdk = lookup_key(header.get_id());
+            if (kdk->cipher != Cipher::AES_256_GCM) {
+                throw std::runtime_error(fmt::format(
+                        "FileReader::create({}): Key {} uses cipher {} but the "
+                        "file is encrypted with {}",
+                        path.string(),
+                        header.get_id(),
+                        kdk->cipher,
+                        header.get_encryption()));
+            }
+            cipher = SymmetricCipher::create(kdk->cipher,
+                                             header.derive_key(*kdk));
+        }
+        compression = header.get_compression();
+        reader = std::make_unique<BinaryFileReader>(
+                header,
+                std::move(cipher),
+                std::make_unique<FileStreamReader>(path,
+                                                   std::move(file_stream)));
+    } else {
+        const auto* header =
+                reinterpret_cast<const EncryptedFileHeader*>(buffer.data());
+        if (buffer.size() != sizeof(EncryptedFileHeader) ||
+            !header->is_encrypted()) {
+            return std::make_unique<FileStreamReader>(path,
+                                                      std::move(file_stream));
+        }
+        if (!header->is_supported()) {
+            throw std::runtime_error(fmt::format(
+                    "FileReader::create({}): File format not supported",
+                    path.string()));
+        }
+        auto kdk = lookup_key(header->get_id());
+        compression = header->get_compression();
+        reader = std::make_unique<EncryptedFileReader>(
                 *kdk,
                 *header,
                 std::make_unique<FileStreamReader>(path,
                                                    std::move(file_stream)));
-
-        switch (compression) {
-        case Compression::None:
-            return enc_file_reader;
-
-        case Compression::Snappy:
-            return std::make_unique<SnappyInflateReader>(
-                    std::move(enc_file_reader));
-        case Compression::ZLIB:
-            return std::make_unique<ZlibInflateReader>(
-                    std::move(enc_file_reader));
-        case Compression::GZIP:
-        case Compression::ZSTD:
-        case Compression::BZIP2:
-            break;
-        }
-
-        throw std::runtime_error(fmt::format(
-                "InflateReader: Unsupported compression: {}", compression));
     }
 
-    return std::make_unique<FileStreamReader>(path, std::move(file_stream));
+    switch (compression) {
+    case Compression::None:
+        return reader;
+    case Compression::Snappy:
+        return std::make_unique<SnappyInflateReader>(std::move(reader));
+    case Compression::ZLIB:
+        // The end of file marker in a Couchbase Binary File tells that the
+        // writer completed the file, so the zlib stream must be complete
+        return std::make_unique<ZlibInflateReader>(std::move(reader),
+                                                   binary_file);
+    case Compression::GZIP:
+    case Compression::ZSTD:
+    case Compression::BZIP2:
+        break;
+    }
+
+    throw std::runtime_error(fmt::format(
+            "InflateReader: Unsupported compression: {}", compression));
 }
 
 } // namespace cb::crypto

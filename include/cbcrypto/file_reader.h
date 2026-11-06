@@ -10,6 +10,7 @@
 
 #pragma once
 
+#include <cbcrypto/binary_file_header.h>
 #include <cbcrypto/common.h>
 #include <cbcrypto/encrypted_file_header.h>
 #include <filesystem>
@@ -52,6 +53,15 @@ public:
     /// Get the encryption header if the file is encrypted
     [[nodiscard]] virtual std::optional<EncryptedFileHeader>
     get_encryption_header() = 0;
+
+    /**
+     * Get the file header if the file is in the Couchbase Binary File
+     * format (the file may or may not be encrypted)
+     */
+    [[nodiscard]] virtual std::optional<BinaryFileHeader>
+    get_binary_file_header() {
+        return std::nullopt;
+    }
 
     /**
      * The file reader tries to read various length fields off the encrypted

@@ -130,12 +130,29 @@ void readKeyStoreFromStdin() {
 }
 
 void print_header(std::string_view filename,
-                  std::optional<EncryptedFileHeader> header) {
+                  std::optional<EncryptedFileHeader> header,
+                  std::optional<BinaryFileHeader> binary_header) {
     if (!printHeader) {
         return;
     }
     std::cout << "File: " << filename << std::endl;
-    if (header) {
+    if (binary_header) {
+        fmt::println("  Couchbase Binary File:");
+        fmt::println("    Encryption: {}", binary_header->get_encryption());
+        if (binary_header->is_encrypted()) {
+            fmt::println("    Key ID: {}", binary_header->get_id());
+            fmt::println("    Key Derivation: {}",
+                         binary_header->get_key_derivation());
+            if (binary_header->get_key_derivation() ==
+                KeyDerivationMethod::PasswordBased) {
+                fmt::println("    PBKDF2 Iterations: {}",
+                             binary_header->get_pbkdf_iterations());
+            }
+        } else {
+            fmt::println("    Checksum: {}", binary_header->get_checksum());
+        }
+        fmt::println("    Compression: {}", binary_header->get_compression());
+    } else if (header) {
         try {
             fmt::println("  Encrypted:");
             fmt::println("    Key ID: {}", header->get_id());
@@ -276,19 +293,23 @@ int main(int argc, char** argv) {
     for (const auto& file : arguments) {
         bool header_printed = false;
         auto do_print_header =
-                [&header_printed](std::string_view filename,
-                                  std::optional<EncryptedFileHeader> header) {
+                [&header_printed](
+                        std::string_view filename,
+                        std::optional<EncryptedFileHeader> header,
+                        std::optional<BinaryFileHeader> binary_header = {}) {
                     if (!header_printed) {
-                        print_header(filename, header);
+                        print_header(filename, header, binary_header);
                         header_printed = true;
                     }
                 };
         try {
             auto reader = FileReader::create(file, key_lookup_callback);
-            do_print_header(file,
-                            dumpEncryptionHeader
-                                    ? reader->get_encryption_header()
-                                    : std::nullopt);
+            do_print_header(
+                    file,
+                    dumpEncryptionHeader ? reader->get_encryption_header()
+                                         : std::nullopt,
+                    dumpEncryptionHeader ? reader->get_binary_file_header()
+                                         : std::nullopt);
             reader->set_max_allowed_chunk_size(
                     std::numeric_limits<uint32_t>::max());
             std::vector<uint8_t> blob(8192);

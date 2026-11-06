@@ -160,6 +160,167 @@ TEST_F(FileUtilitiesTest, rewriteEncryptedToUnencrypted) {
     EXPECT_EQ("This is the content", reader->read());
 }
 
+/// A Couchbase Binary File keeps its name (and compression) when it is
+/// rewritten between the encrypted and unencrypted form
+TEST_F(FileUtilitiesTest, rewriteBinaryFile) {
+    const auto file = dir / "file.cbf";
+    auto writer =
+            FileWriter::create_binary_file({}, file, 0, Compression::Snappy);
+    writer->write("This is the content");
+    writer->close();
+    writer.reset();
+
+    const auto lookup = [this](auto id) { return keystore.lookup(id); };
+    const auto filter = [](const std::filesystem::path& path) {
+        return path.extension() == ".cbf";
+    };
+    const auto no_error = [](std::string_view, const nlohmann::json&) {};
+    EXPECT_TRUE(findDeksInUse(dir, filter, no_error).empty());
+
+    // Encrypt the file
+    std::string seen_key = "not called";
+    maybeRewriteFiles(
+            dir,
+            [&seen_key](const auto& path, auto key) {
+                seen_key = key;
+                return true;
+            },
+            keystore.getActiveKey(),
+            lookup,
+            no_error);
+    EXPECT_EQ("", seen_key);
+    ASSERT_EQ(1,
+              std::distance(std::filesystem::directory_iterator(dir),
+                            std::filesystem::directory_iterator()));
+    auto reader = FileReader::create(file, lookup);
+    EXPECT_TRUE(reader->is_encrypted());
+    EXPECT_EQ(Compression::Snappy,
+              reader->get_binary_file_header()->get_compression());
+    EXPECT_EQ("This is the content", reader->read());
+    reader.reset();
+
+    const auto deks = findDeksInUse(dir, filter, no_error);
+    ASSERT_EQ(1, deks.size());
+    EXPECT_EQ(keystore.getActiveKey()->id, *deks.begin());
+
+    // And decrypt it again
+    maybeRewriteFiles(
+            dir,
+            [&seen_key](const auto& path, auto key) {
+                seen_key = key;
+                return true;
+            },
+            {},
+            lookup,
+            no_error);
+    EXPECT_EQ(keystore.getActiveKey()->id, seen_key);
+    ASSERT_EQ(1,
+              std::distance(std::filesystem::directory_iterator(dir),
+                            std::filesystem::directory_iterator()));
+    reader = FileReader::create(file, lookup);
+    EXPECT_FALSE(reader->is_encrypted());
+    EXPECT_EQ(Compression::Snappy,
+              reader->get_binary_file_header()->get_compression());
+    EXPECT_EQ("This is the content", reader->read());
+    EXPECT_TRUE(findDeksInUse(dir, filter, no_error).empty());
+}
+
+/// An incomplete .cbf file should not be rewritten as that would add the
+/// end of file marker and make the truncated file look complete
+TEST_F(FileUtilitiesTest, rewriteIncompleteBinaryFile) {
+    const auto file = dir / "file.cbf";
+    auto writer = FileWriter::create_binary_file({}, file, 0);
+    writer->write("This is the content");
+    writer->close();
+    writer.reset();
+    // Remove the end of file marker
+    std::filesystem::resize_file(file, std::filesystem::file_size(file) - 8);
+    const auto before = cb::io::loadFile(file);
+
+    const auto lookup = [this](auto id) { return keystore.lookup(id); };
+    bool error = false;
+    maybeRewriteFiles(
+            dir,
+            [](const auto&, auto) { return true; },
+            keystore.getActiveKey(),
+            lookup,
+            [&error](std::string_view, const nlohmann::json&) {
+                error = true;
+            });
+    EXPECT_TRUE(error);
+    ASSERT_EQ(1,
+              std::distance(std::filesystem::directory_iterator(dir),
+                            std::filesystem::directory_iterator()))
+            << "The temporary file should be removed";
+    EXPECT_EQ(before, cb::io::loadFile(file));
+}
+
+/**
+ * A .cbf file truncated at any offset (including within the header) is
+ * reported and left unchanged, and doesn't stop the rewrite of the other
+ * files in the directory
+ */
+TEST_F(FileUtilitiesTest, rewriteTruncatedBinaryFile) {
+    const auto file = dir / "file.cbf";
+    const auto other = dir / "other.cbf";
+    auto writer = FileWriter::create_binary_file({}, file, 0);
+    writer->write("This is the content");
+    writer->close();
+    writer.reset();
+    const auto data = cb::io::loadFile(file);
+
+    const auto lookup = [this](auto id) { return keystore.lookup(id); };
+    for (std::size_t length = 0; length < data.size(); ++length) {
+        SCOPED_TRACE(length);
+        cb::io::saveFile(file, std::string_view{data}.substr(0, length));
+        cb::io::saveFile(other, data);
+
+        std::vector<std::string> errors;
+        maybeRewriteFiles(
+                dir,
+                [](const auto&, auto) { return true; },
+                keystore.getActiveKey(),
+                lookup,
+                [&errors, &file](std::string_view, const nlohmann::json& json) {
+                    EXPECT_EQ(file.string(), json["path"].get<std::string>());
+                    errors.emplace_back(json.dump());
+                });
+        EXPECT_FALSE(errors.empty());
+        EXPECT_EQ(2,
+                  std::distance(std::filesystem::directory_iterator(dir),
+                                std::filesystem::directory_iterator()))
+                << "The temporary file should be removed";
+        EXPECT_EQ(data.substr(0, length), cb::io::loadFile(file));
+        EXPECT_TRUE(FileReader::create(other, lookup)->is_encrypted())
+                << "The other file should be rewritten";
+    }
+}
+
+/**
+ * A .cbf file which isn't a Couchbase Binary File is reported and left
+ * unchanged (rewriting it would turn it into one)
+ */
+TEST_F(FileUtilitiesTest, rewriteBinaryFileWithoutMagic) {
+    const auto file = dir / "file.cbf";
+    const std::string content(1024, 'a');
+    cb::io::saveFile(file, content);
+
+    bool error = false;
+    maybeRewriteFiles(
+            dir,
+            [](const auto&, auto) { return true; },
+            keystore.getActiveKey(),
+            [this](auto id) { return keystore.lookup(id); },
+            [&error](std::string_view, const nlohmann::json&) {
+                error = true;
+            });
+    EXPECT_TRUE(error);
+    EXPECT_EQ(1,
+              std::distance(std::filesystem::directory_iterator(dir),
+                            std::filesystem::directory_iterator()));
+    EXPECT_EQ(content, cb::io::loadFile(file));
+}
+
 /// Decrypting a file with compression enabled should produce a gzip file
 /// named <name><unencrypted_extension>.gz next to the original file
 TEST_F(FileUtilitiesTest, rewriteEncryptedToUnencryptedCompressed) {

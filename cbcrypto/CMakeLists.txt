@@ -1,4 +1,5 @@
 add_library(cbcrypto STATIC
+        binary_file_header.cc
         common.cc
         digest.cc
         dump_keys_runner.cc
@@ -11,6 +12,7 @@ add_library(cbcrypto STATIC
         key_store.cc
         random_gen.cc
         symmetric.cc
+        ${Platform_SOURCE_DIR}/include/cbcrypto/binary_file_header.h
         ${Platform_SOURCE_DIR}/include/cbcrypto/common.h
         ${Platform_SOURCE_DIR}/include/cbcrypto/digest.h
         ${Platform_SOURCE_DIR}/include/cbcrypto/dump_keys_runner.h
@@ -40,6 +42,7 @@ target_link_libraries(cbcrypto
         ZLIB::ZLIB)
 
 cb_add_test_executable(cbcrypto_unit_test
+        binary_file_test.cc
         cbcrypto_test.cc
         digest_test.cc
         file_utilities_test.cc
@@ -54,7 +57,8 @@ target_link_libraries(cbcrypto_unit_test
                      cbcrypto
                      GTest::gtest
                      GTest::gtest_main
-                     platform)
+                     platform
+                     ZLIB::ZLIB)
 target_compile_definitions(cbcrypto_unit_test
         PRIVATE SOURCE_PATH="${CMAKE_CURRENT_SOURCE_DIR}")
 add_test(cbcrypto_unit_test cbcrypto_unit_test)
