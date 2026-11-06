@@ -13,11 +13,14 @@
 #include <cbcrypto/file_writer.h>
 #include <folly/portability/GTest.h>
 #include <gsl/gsl-lite.hpp>
+#include <platform/cb_time.h>
 #include <platform/dirutils.h>
 #include <platform/socket.h>
 #include <zlib.h>
+#include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <thread>
 
 using namespace cb::crypto;
 using namespace std::string_view_literals;
@@ -656,4 +659,299 @@ TEST_F(BinaryFileTest, EncryptedFileFormatStillSupported) {
     EXPECT_TRUE(reader->get_encryption_header().has_value());
     EXPECT_FALSE(reader->get_binary_file_header().has_value());
     EXPECT_EQ(content, reader->read());
+}
+
+/** Reading a Couchbase Binary File while it is being written */
+class BinaryFileTailTest : public BinaryFileTest {
+protected:
+    void TearDown() override {
+        BinaryFileTest::TearDown();
+        std::error_code ec;
+        remove(complete_file, ec);
+    }
+
+    /**
+     * Write a complete file to complete_file with a flush after each
+     * chunk of content
+     *
+     * @return The content of the file
+     */
+    std::string write_complete_file(const SharedKeyDerivationKey& key,
+                                    Compression compression) {
+        auto writer = FileWriter::create_binary_file(
+                key, complete_file, 0, compression);
+        for (const auto& chunk : chunks) {
+            writer->write(chunk);
+            writer->flush();
+        }
+        writer->close();
+        writer.reset();
+        return cb::io::loadFile(complete_file);
+    }
+
+    /** Append the data to the file (the way a writer would) */
+    void append(std::string_view data) {
+        auto* fp = fopen(file.string().c_str(), "ab");
+        ASSERT_NE(nullptr, fp);
+        ASSERT_EQ(data.size(), fwrite(data.data(), 1, data.size(), fp));
+        fclose(fp);
+    }
+
+    /**
+     * Read the file with wait_for_next_chunk() until the end of file
+     * marker is read
+     */
+    static std::string tail(FileReader& reader,
+                            std::chrono::milliseconds timeout) {
+        std::string ret;
+        while (true) {
+            auto chunk = reader.wait_for_next_chunk(timeout);
+            if (!chunk) {
+                ADD_FAILURE() << "Timed out waiting for data";
+                return ret;
+            }
+            if (chunk->empty()) {
+                return ret;
+            }
+            ret.append(*chunk);
+        }
+    }
+
+    std::string get_content() const {
+        std::string ret;
+        for (const auto& chunk : chunks) {
+            ret.append(chunk);
+        }
+        return ret;
+    }
+
+    const std::filesystem::path complete_file = file.string() + ".complete";
+    const std::vector<std::string> chunks = {
+            std::string(1000, 'a'), "The middle", std::string(2000, 'b')};
+};
+
+/**
+ * Feed the file to the reader one byte at a time so that every possible
+ * partial chunk (and partial end of file marker) is seen by the reader
+ */
+TEST_F(BinaryFileTailTest, ByteByByte) {
+    SharedKeyDerivationKey key = KeyDerivationKey::generate();
+    for (const auto& current : {SharedKeyDerivationKey{}, key}) {
+        for (auto compression :
+             {Compression::None, Compression::Snappy, Compression::ZLIB}) {
+            SCOPED_TRACE(fmt::format("encrypted:{} compression:{}",
+                                     current != nullptr,
+                                     compression));
+            const auto data = write_complete_file(current, compression);
+            const auto header_length =
+                    BinaryFileHeader::get_header_length(data);
+            std::filesystem::remove(file);
+            append(data.substr(0, header_length));
+            auto reader = create_reader(current);
+
+            std::string content;
+            std::size_t empty_chunks = 0;
+            for (std::size_t ii = header_length; ii < data.size(); ++ii) {
+                append(data.substr(ii, 1));
+                auto chunk = reader->wait_for_next_chunk(
+                        std::chrono::milliseconds{0});
+                if (chunk) {
+                    if (chunk->empty()) {
+                        ++empty_chunks;
+                        EXPECT_EQ(data.size() - 1, ii)
+                                << "The end of file marker was reported "
+                                   "before the file was complete";
+                    }
+                    content.append(*chunk);
+                }
+            }
+            EXPECT_EQ(1, empty_chunks);
+            EXPECT_EQ(get_content(), content);
+        }
+    }
+}
+
+/** The data flushed by the writer is readable before the file is closed */
+TEST_F(BinaryFileTailTest, Timeout) {
+    SharedKeyDerivationKey key = KeyDerivationKey::generate();
+    auto writer =
+            FileWriter::create_binary_file(key, file, 0, Compression::ZLIB);
+    auto reader = create_reader(key);
+    EXPECT_FALSE(reader->wait_for_next_chunk(std::chrono::milliseconds{0}));
+
+    writer->write("hello");
+    writer->flush();
+    EXPECT_EQ("hello",
+              reader->wait_for_next_chunk(std::chrono::milliseconds{0}));
+
+    const auto start = std::chrono::steady_clock::now();
+    EXPECT_FALSE(reader->wait_for_next_chunk(std::chrono::milliseconds{50}));
+    EXPECT_LE(std::chrono::milliseconds{50},
+              std::chrono::steady_clock::now() - start);
+
+    writer->close();
+    EXPECT_EQ("", reader->wait_for_next_chunk(std::chrono::seconds{10}));
+    // And the end of file marker is reported again
+    EXPECT_EQ("", reader->wait_for_next_chunk(std::chrono::milliseconds{0}));
+}
+
+/** Read the file while another thread writes to it */
+TEST_F(BinaryFileTailTest, ConcurrentWriter) {
+    SharedKeyDerivationKey key = KeyDerivationKey::generate();
+    auto writer =
+            FileWriter::create_binary_file(key, file, 1024, Compression::ZLIB);
+    auto reader = create_reader(key);
+
+    std::string expected;
+    for (int ii = 0; ii < 200; ++ii) {
+        expected.append(fmt::format("This is line {}\n", ii));
+    }
+    std::thread thread([&writer, &expected] {
+        std::string_view remaining = expected;
+        while (!remaining.empty()) {
+            const auto line = remaining.substr(0, remaining.find('\n') + 1);
+            writer->write(line);
+            writer->flush();
+            remaining.remove_prefix(line.size());
+            std::this_thread::sleep_for(std::chrono::microseconds{100});
+        }
+        writer->close();
+    });
+    const auto content = tail(*reader, std::chrono::seconds{30});
+    thread.join();
+    EXPECT_EQ(expected, content);
+}
+
+/** FileReader::create() waits for the rest of a partial header */
+TEST_F(BinaryFileTailTest, PartialHeader) {
+    SharedKeyDerivationKey key = KeyDerivationKey::generate();
+    const auto data = write_complete_file(key, Compression::None);
+    for (std::size_t length : {std::size_t{1},
+                               BinaryFileHeader::Magic.size(),
+                               BinaryFileHeader::PrefixSize,
+                               BinaryFileHeader::get_header_length(data) - 1}) {
+        SCOPED_TRACE(length);
+        std::filesystem::remove(file);
+        append(data.substr(0, length));
+        std::thread thread([this, &data, length] {
+            std::this_thread::sleep_for(std::chrono::milliseconds{50});
+            append(data.substr(length));
+        });
+        auto reader = FileReader::create(
+                file,
+                [&key](auto) -> SharedKeyDerivationKey { return key; },
+                std::chrono::seconds{30});
+        thread.join();
+        ASSERT_TRUE(reader->get_binary_file_header().has_value());
+        EXPECT_EQ(get_content(), tail(*reader, std::chrono::seconds{0}));
+    }
+}
+
+/** A partial header is still an error without a wait time */
+TEST_F(BinaryFileTailTest, PartialHeaderWithoutWaitTime) {
+    const auto data = write_complete_file({}, Compression::None);
+    for (std::size_t length = BinaryFileHeader::Magic.size();
+         length < BinaryFileHeader::get_header_length(data);
+         ++length) {
+        SCOPED_TRACE(length);
+        std::filesystem::remove(file);
+        append(data.substr(0, length));
+        EXPECT_THROW(create_reader({}), std::underflow_error);
+    }
+}
+
+/**
+ * Without a wait time a file containing only the first bytes of the magic
+ * may be a plain file
+ */
+TEST_F(BinaryFileTailTest, PartialMagicWithoutWaitTime) {
+    const auto data = write_complete_file({}, Compression::None);
+    std::filesystem::remove(file);
+    append(data.substr(0, BinaryFileHeader::Magic.size() - 1));
+    auto reader = create_reader({});
+    EXPECT_FALSE(reader->get_binary_file_header().has_value());
+    EXPECT_EQ(data.substr(0, BinaryFileHeader::Magic.size() - 1),
+              reader->read());
+}
+
+/** A header which is still partial when the wait time expires is reported */
+TEST_F(BinaryFileTailTest, PartialHeaderWaitTimeExpires) {
+    const auto data = write_complete_file({}, Compression::None);
+    for (std::size_t length = 1;
+         length < BinaryFileHeader::get_header_length(data);
+         ++length) {
+        SCOPED_TRACE(length);
+        std::filesystem::remove(file);
+        append(data.substr(0, length));
+        EXPECT_THROW(FileReader::create(
+                             file,
+                             [](auto) -> SharedKeyDerivationKey { return {}; },
+                             std::chrono::milliseconds{1}),
+                     std::underflow_error);
+    }
+}
+
+/** wait_for_next_chunk() uses cb::time::steady_clock for the timeout */
+TEST_F(BinaryFileTailTest, TimeoutUsesStaticClock) {
+    cb::time::StaticClockGuard guard;
+    auto writer =
+            FileWriter::create_binary_file({}, file, 0, Compression::None);
+    auto reader = create_reader({});
+    // The static clock doesn't move unless advanced, so the wait only
+    // ends when the clock is advanced past the deadline
+    std::thread thread([] {
+        std::this_thread::sleep_for(std::chrono::milliseconds{50});
+        cb::time::steady_clock::advance(std::chrono::hours{1});
+    });
+    EXPECT_FALSE(reader->wait_for_next_chunk(std::chrono::minutes{30}));
+    thread.join();
+}
+
+TEST_F(BinaryFileTailTest, DataAfterEndOfFileMarker) {
+    const auto data = write_complete_file({}, Compression::None);
+    std::filesystem::remove(file);
+    append(data);
+    append("x");
+    auto reader = create_reader({});
+    try {
+        (void)tail(*reader, std::chrono::seconds{0});
+        FAIL() << "Data after the end of file marker should be rejected";
+    } catch (const std::runtime_error& error) {
+        EXPECT_NE(std::string_view::npos,
+                  std::string_view{error.what()}.find("end of file marker"))
+                << error.what();
+    }
+}
+
+/**
+ * The zlib stream must also be complete when the end of file marker is
+ * read while tailing the file
+ */
+TEST_F(BinaryFileTailTest, ZlibStreamIncomplete) {
+    write_unencrypted_file(Compression::ZLIB,
+                           {deflate_zlib_stream(content, Z_SYNC_FLUSH)});
+    auto reader = create_reader({});
+    // All of the data was flushed, so it may be read
+    EXPECT_EQ(content, reader->wait_for_next_chunk(std::chrono::seconds{0}));
+    try {
+        (void)reader->wait_for_next_chunk(std::chrono::seconds{0});
+        FAIL() << "An incomplete zlib stream should be rejected";
+    } catch (const std::runtime_error& error) {
+        EXPECT_NE(std::string_view::npos,
+                  std::string_view{error.what()}.find(
+                          "ends before the end of the zlib stream"))
+                << error.what();
+    }
+}
+
+/** Only Couchbase Binary Files may be tailed */
+TEST_F(BinaryFileTailTest, NotSupportedForEncryptedFileFormat) {
+    SharedKeyDerivationKey key = KeyDerivationKey::generate();
+    auto writer = FileWriter::create(key, file);
+    writer->write(content);
+    writer->close();
+    writer.reset();
+    auto reader = create_reader(key);
+    EXPECT_THROW((void)reader->wait_for_next_chunk(std::chrono::seconds{0}),
+                 std::logic_error);
 }

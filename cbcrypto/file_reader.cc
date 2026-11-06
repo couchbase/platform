@@ -18,12 +18,17 @@
 #include <fcntl.h>
 #include <fmt/format.h>
 #include <folly/io/IOBuf.h>
+#include <folly/lang/Assume.h>
+#include <gsl/gsl-lite.hpp>
 #include <platform/cb_time.h>
 #include <platform/compress.h>
 #include <platform/dirutils.h>
 #include <platform/socket.h>
 #include <platform/string_utilities.h>
 #include <zlib.h>
+#include <algorithm>
+#include <chrono>
+#include <thread>
 
 #ifdef WIN32
 // The UCRT declares the POSIX names open()/close()/fdopen() (folly's
@@ -39,6 +44,13 @@
 #endif
 
 namespace cb::crypto {
+
+std::optional<std::string> FileReader::wait_for_next_chunk(
+        std::chrono::milliseconds) {
+    throw std::logic_error(
+            "FileReader::wait_for_next_chunk(): Only supported for Couchbase "
+            "Binary Files");
+}
 
 std::string FileReader::read() {
     std::string ret;
@@ -93,6 +105,22 @@ public:
 
     bool eof() override {
         return feof(fp.get());
+    }
+
+    /** Move to the provided offset in the file (and clear the EOF state) */
+    void seek(std::size_t offset) {
+#ifdef WIN32
+        const auto rc =
+                _fseeki64(fp.get(), gsl::narrow<__int64>(offset), SEEK_SET);
+#else
+        const auto rc = fseeko(fp.get(), gsl::narrow<off_t>(offset), SEEK_SET);
+#endif
+        if (rc != 0) {
+            throw std::system_error(
+                    errno,
+                    std::system_category(),
+                    fmt::format("FileStreamReader::seek({}): failed", offset));
+        }
     }
 
     [[nodiscard]] bool is_encrypted() const override {
@@ -271,11 +299,7 @@ public:
         while (current_chunk->length() == 0 && !file->eof()) {
             do_read();
         }
-
-        std::string ret(reinterpret_cast<const char*>(current_chunk->data()),
-                        current_chunk->length());
-        current_chunk->trimStart(current_chunk->length());
-        return ret;
+        return take_current_chunk();
     }
 
 protected:
@@ -297,20 +321,54 @@ protected:
     virtual void end_of_file() {
     }
 
+    /** The result of trying to read a chunk */
+    enum class ReadResult {
+        /** A chunk was read and decoded */
+        Chunk,
+        /** The end of the file was reached at a chunk boundary */
+        EndOfFile,
+        /** The file ends in the middle of the chunk length */
+        PartialSize,
+        /** The file ends in the middle of the chunk data */
+        PartialData
+    };
+
     /**
      * Get the next chunk of data and decode it. See the Chunk section
      * in EncryptedFileFormat.md and BinaryFileFormat.md for a description
      * of the chunk layout
      */
     void do_read() {
+        switch (read_chunk()) {
+        case ReadResult::Chunk:
+            return;
+        case ReadResult::EndOfFile:
+            end_of_file();
+            return;
+        case ReadResult::PartialSize:
+            throw std::underflow_error("ChunkedFileReader: Missing Chunk size");
+        case ReadResult::PartialData:
+            throw std::underflow_error("ChunkedFileReader: Missing Chunk data");
+        }
+        folly::assume_unreachable();
+    }
+
+    /**
+     * Try to read the next chunk and append the decoded data to
+     * current_chunk. The file position is left after whatever was read
+     * (also for a partial chunk), and offset is only moved past complete
+     * chunks.
+     *
+     * @throws std::runtime_error if the chunk can't be decoded
+     */
+    ReadResult read_chunk() {
         uint32_t chunk_size;
         auto nr = file->read(&chunk_size, sizeof(uint32_t));
         if (nr == 0) {
-            end_of_file();
-            return;
+            return ReadResult::EndOfFile;
         }
         if (nr != sizeof(uint32_t)) {
-            throw std::underflow_error("ChunkedFileReader: Missing Chunk size");
+            return ReadResult::PartialSize;
         }
         chunk_size = ntohl(chunk_size);
         if (static_cast<std::size_t>(chunk_size) > max_allowed_chunk_size) {
@@ -324,7 +382,7 @@ protected:
         std::string buffer;
         buffer.resize(chunk_size);
         if (file->read(buffer) != buffer.size()) {
-            throw std::underflow_error("ChunkedFileReader: Missing Chunk data");
+            return ReadResult::PartialData;
         }
 
         auto decrypted = decode(std::move(buffer), offset);
@@ -337,6 +395,15 @@ protected:
                     decrypted.size(),
                     current_chunk->writableTail());
         current_chunk->append(decrypted.size());
+        return ReadResult::Chunk;
+    }
+
+    /** Remove and return the data in current_chunk */
+    std::string take_current_chunk() {
+        std::string ret(reinterpret_cast<const char*>(current_chunk->data()),
+                        current_chunk->length());
+        current_chunk->trimStart(current_chunk->length());
+        return ret;
     }
 
     std::size_t offset;
@@ -408,7 +475,49 @@ public:
         return header;
     }
 
+    std::optional<std::string> wait_for_next_chunk(
+            std::chrono::milliseconds timeout) override {
+        const auto deadline = cb::time::steady_clock::now() + timeout;
+        std::chrono::milliseconds backoff{1};
+        while (current_chunk->length() == 0) {
+            if (complete) {
+                // Nothing may follow the end of file marker
+                char byte;
+                if (file->read(&byte, sizeof(byte)) != 0) {
+                    throw std::runtime_error(fmt::format(
+                            "BinaryFileReader: Data at offset {} after the "
+                            "end of file marker",
+                            offset));
+                }
+                file->seek(offset);
+                return std::string{};
+            }
+
+            if (read_chunk() == ReadResult::Chunk) {
+                continue;
+            }
+
+            // The writer hasn't written the complete chunk yet. Move back
+            // to the start of the chunk (which also clears the EOF state)
+            // and try again later
+            file->seek(offset);
+            const auto now = cb::time::steady_clock::now();
+            if (now >= deadline) {
+                return std::nullopt;
+            }
+            std::this_thread::sleep_for(std::min(
+                    backoff,
+                    std::chrono::ceil<std::chrono::milliseconds>(deadline -
+                                                                 now)));
+            backoff = std::min(backoff * 2, MaxBackoff);
+        }
+        return take_current_chunk();
+    }
+
 protected:
+    /** The maximum time to sleep between checking for more data */
+    static constexpr std::chrono::milliseconds MaxBackoff{100};
+
     std::string decode(std::string chunk, std::size_t chunk_offset) override {
         if (complete) {
             throw std::runtime_error(fmt::format(
@@ -510,6 +619,21 @@ public:
         return ret;
     }
 
+    std::optional<std::string> wait_for_next_chunk(
+            std::chrono::milliseconds timeout) override {
+        if (!current_chunk.empty()) {
+            std::string ret;
+            ret.swap(current_chunk);
+            return ret;
+        }
+        // Each chunk contains a complete Snappy block
+        auto chunk = underlying->wait_for_next_chunk(timeout);
+        if (!chunk || chunk->empty()) {
+            return chunk;
+        }
+        return inflate(*chunk);
+    }
+
     std::size_t read(std::span<uint8_t> buffer) override {
         std::size_t nr = 0;
         do {
@@ -603,36 +727,40 @@ public:
                 check_stream_complete();
                 return {};
             }
-
-            zstream.avail_in = gsl::narrow_cast<uInt>(chunk.size());
-            zstream.next_in =
-                    reinterpret_cast<Bytef*>(const_cast<char*>(chunk.data()));
-            check_not_after_stream_end();
-
-            do {
-                zstream.avail_out = gsl::narrow_cast<uInt>(buffer.size());
-                zstream.next_out = buffer.data();
-                // Z_BUF_ERROR is not an error; it is returned when the
-                // output buffer was filled exactly by the previous call and
-                // all of the input was consumed (for instance when the
-                // writer flushed the stream)
-                auto rc = inflate(&zstream, Z_NO_FLUSH);
-                if (rc != Z_OK && rc != Z_STREAM_END && rc != Z_BUF_ERROR) {
-                    throw std::runtime_error(fmt::format(
-                            "ZlibInflateReader: Failed to inflate data: {} {}",
-                            rc,
-                            zstream.msg ? zstream.msg : ""));
-                }
-                auto nbytes = buffer.size() - zstream.avail_out;
-                ret.append(reinterpret_cast<const char*>(buffer.data()),
-                           nbytes);
-                if (rc == Z_STREAM_END) {
-                    stream_end = true;
-                    check_not_after_stream_end();
-                }
-            } while (zstream.avail_out == 0);
+            ret = inflate_chunk(chunk);
         } while (ret.empty());
         return ret;
+    }
+
+    std::optional<std::string> wait_for_next_chunk(
+            std::chrono::milliseconds timeout) override {
+        if (!current_chunk.empty()) {
+            std::string ret;
+            ret.swap(current_chunk);
+            return ret;
+        }
+        const auto deadline = cb::time::steady_clock::now() + timeout;
+        while (true) {
+            const auto remaining =
+                    std::max(std::chrono::milliseconds::zero(),
+                             std::chrono::ceil<std::chrono::milliseconds>(
+                                     deadline - cb::time::steady_clock::now()));
+            auto chunk = underlying->wait_for_next_chunk(remaining);
+            if (!chunk) {
+                return chunk;
+            }
+            if (chunk->empty()) {
+                // The end of file marker was read
+                check_stream_complete();
+                return chunk;
+            }
+            // The compressed stream is split over the chunks, so a chunk
+            // may not produce any output on its own
+            auto ret = inflate_chunk(*chunk);
+            if (!ret.empty()) {
+                return ret;
+            }
+        }
     }
 
     ~ZlibInflateReader() override {
@@ -662,6 +790,38 @@ protected:
             current_chunk = data.substr(nbytes);
         }
         return nbytes;
+    }
+
+    /** Pass the (compressed) chunk to zlib and return the inflated data */
+    std::string inflate_chunk(std::string_view chunk) {
+        std::string ret;
+        zstream.avail_in = gsl::narrow_cast<uInt>(chunk.size());
+        zstream.next_in =
+                reinterpret_cast<Bytef*>(const_cast<char*>(chunk.data()));
+        check_not_after_stream_end();
+
+        do {
+            zstream.avail_out = gsl::narrow_cast<uInt>(buffer.size());
+            zstream.next_out = buffer.data();
+            // Z_BUF_ERROR is not an error; it is returned when the output
+            // buffer was filled exactly by the previous call and all of the
+            // input was consumed (for instance when the writer flushed the
+            // stream)
+            auto rc = inflate(&zstream, Z_NO_FLUSH);
+            if (rc != Z_OK && rc != Z_STREAM_END && rc != Z_BUF_ERROR) {
+                throw std::runtime_error(fmt::format(
+                        "ZlibInflateReader: Failed to inflate data: {} {}",
+                        rc,
+                        zstream.msg ? zstream.msg : ""));
+            }
+            auto nbytes = buffer.size() - zstream.avail_out;
+            ret.append(reinterpret_cast<const char*>(buffer.data()), nbytes);
+            if (rc == Z_STREAM_END) {
+                stream_end = true;
+                check_not_after_stream_end();
+            }
+        } while (zstream.avail_out == 0);
+        return ret;
     }
 
     /**
@@ -701,6 +861,38 @@ protected:
     std::vector<uint8_t> buffer;
     std::string current_chunk;
 };
+
+/**
+ * Check if the provided data is the start of an incomplete Couchbase
+ * Binary File header
+ *
+ * @param data The data read from the start of the file
+ * @return The number of bytes needed to read the (rest of the) header, or 0
+ *         if the data isn't an incomplete Couchbase Binary File header
+ */
+static std::size_t get_missing_binary_file_header_size(std::string_view data) {
+    if (data.empty()) {
+        return 0;
+    }
+    if (data.size() < BinaryFileHeader::Magic.size()) {
+        return BinaryFileHeader::Magic.starts_with(data)
+                       ? BinaryFileHeader::PrefixSize
+                       : 0;
+    }
+    if (!BinaryFileHeader::has_magic(data)) {
+        return 0;
+    }
+    if (data.size() < BinaryFileHeader::PrefixSize) {
+        return BinaryFileHeader::PrefixSize;
+    }
+    try {
+        const auto length = BinaryFileHeader::get_header_length(data);
+        return data.size() < length ? length : 0;
+    } catch (const std::exception&) {
+        // Let the caller report the invalid header
+        return 0;
+    }
+}
 
 std::unique_ptr<FileReader> FileReader::create(
         const std::filesystem::path& path,
@@ -761,8 +953,39 @@ std::unique_ptr<FileReader> FileReader::create(
     // Read enough of the file to detect the file format. Note that a
     // Couchbase Binary File may be smaller than the Couchbase Encrypted
     // File header
-    std::string buffer(sizeof(EncryptedFileHeader), '\0');
-    buffer.resize(fread(buffer.data(), 1, buffer.size(), fp));
+    std::string buffer;
+    auto read_start_of_file = [fp, &buffer](std::size_t size) {
+        // rewind() also clears the EOF and error state left by a previous
+        // read if the file is shorter than what it tried to read
+        rewind(fp);
+        buffer.resize(size);
+        buffer.resize(fread(buffer.data(), 1, buffer.size(), fp));
+    };
+    read_start_of_file(sizeof(EncryptedFileHeader));
+
+    // A Couchbase Binary File which is still being written may not
+    // contain the complete header yet. Wait for the rest of it (an empty
+    // file isn't waited for, as it may be a plain file)
+    std::size_t needed;
+    while (waittime != std::chrono::microseconds::zero() &&
+           (needed = get_missing_binary_file_header_size(buffer)) != 0 &&
+           cb::time::steady_clock::now() <= timeout) {
+        std::this_thread::sleep_for(std::chrono::milliseconds{10});
+        read_start_of_file(std::max(sizeof(EncryptedFileHeader), needed));
+    }
+
+    // Report a file which is still too short to tell its header length the
+    // same way as a partial header (handled below). Without a wait time
+    // only a file which contains the complete magic is reported, as a plain
+    // file may happen to start with the first bytes of the magic.
+    if (buffer.size() < BinaryFileHeader::PrefixSize &&
+        get_missing_binary_file_header_size(buffer) != 0 &&
+        (waittime != std::chrono::microseconds::zero() ||
+         BinaryFileHeader::has_magic(buffer))) {
+        throw std::underflow_error(fmt::format(
+                "FileReader::create({}): Partial Couchbase Binary File header",
+                path.string()));
+    }
 
     std::unique_ptr<FileReader> reader;
     Compression compression = Compression::None;
@@ -770,13 +993,8 @@ std::unique_ptr<FileReader> FileReader::create(
     if (binary_file) {
         const auto header_length = BinaryFileHeader::get_header_length(buffer);
         if (buffer.size() < header_length) {
-            // The header is longer than what was read above. Read it again
-            // from the start of the file (rewind() also clears the EOF and
-            // error state left by the read above if the file is shorter
-            // than what it tried to read)
-            rewind(fp);
-            buffer.resize(header_length);
-            buffer.resize(fread(buffer.data(), 1, buffer.size(), fp));
+            // The header is longer than what was read above
+            read_start_of_file(header_length);
             if (buffer.size() != header_length) {
                 throw std::underflow_error(fmt::format(
                         "FileReader::create({}): Partial Couchbase Binary "

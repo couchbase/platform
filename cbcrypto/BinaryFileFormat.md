@@ -237,6 +237,23 @@ truncated without the reader detecting it.
 A file containing no data consists of the file header followed by the
 end of file marker.
 
+## Reading a file which is being written
+
+A reader may read a file while it is being written (like `tail -f`), as
+the end of file marker tells when the file is complete. When the reader
+hits the end of the file in the middle of the header or a chunk, or at
+a chunk boundary before the end of file marker, it should wait for the
+writer to write more data and retry reading from the start of the
+header or chunk.
+
+The data is only visible to such a reader once the writer has written
+the chunk containing it. A writer using ZLIB compression must flush the
+zlib stream (`Z_SYNC_FLUSH`) for the data written so far to be included
+in a chunk.
+
+There is no way for the reader to tell a slow writer from one which
+crashed, so it should use a timeout.
+
 ## Updating a file
 
 Readers open the file by its name and determine from the header whether

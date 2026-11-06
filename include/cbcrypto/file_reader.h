@@ -13,8 +13,10 @@
 #include <cbcrypto/binary_file_header.h>
 #include <cbcrypto/common.h>
 #include <cbcrypto/encrypted_file_header.h>
+#include <chrono>
 #include <filesystem>
 #include <functional>
+#include <optional>
 #include <span>
 #include <string>
 
@@ -37,9 +39,15 @@ public:
      *
      * @param path The file to read
      * @param key_lookup_function A function to look up the named key
-     * @param waittime The wait time for the file to appear (if missing)
+     * @param waittime The wait time for the file to appear (if missing),
+     *                 and for the rest of the header to be written if the
+     *                 file contains the start of a Couchbase Binary File
+     *                 header
      * @return A new instance of the file reader
      * @throws std::runtime_error if an error occurs
+     * @throws std::underflow_error if the file contains a partial Couchbase
+     *         Binary File header (with a wait time this includes a file
+     *         which only contains the first bytes of the magic)
      */
     static std::unique_ptr<FileReader> create(
             const std::filesystem::path& path,
@@ -91,6 +99,28 @@ public:
      * @throws std::underflow_error if a partial chunk is detected
      */
     virtual std::string nextChunk() = 0;
+
+    /**
+     * Wait for the next chunk of data in a file which may still be
+     * written to (like "tail -f"). A partial chunk at the end of the file
+     * isn't an error, but means that the writer hasn't written the rest of
+     * it yet. Only supported for Couchbase Binary Files, where the end of
+     * file marker tells when the writer is done. It should not be mixed
+     * with the other methods to read data.
+     *
+     * Note that the writer must flush() the data for it to be readable
+     * (when using ZLIB compression the data is passed through zlib as
+     * part of flush()).
+     *
+     * @param timeout The maximum time to wait for more data to be written
+     * @return The next chunk of data, an empty string when the end of file
+     *         marker is read (the file is complete), or std::nullopt if
+     *         no complete chunk was written within the timeout
+     * @throws std::logic_error if the file isn't a Couchbase Binary File
+     * @throws std::runtime_error if the file is invalid
+     */
+    [[nodiscard]] virtual std::optional<std::string> wait_for_next_chunk(
+            std::chrono::milliseconds timeout);
 
     virtual ~FileReader() = default;
 
