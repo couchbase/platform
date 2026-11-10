@@ -386,9 +386,17 @@ crc32c_function setup_crc32c() {
     // check to see if the running system supports CRC32.
     unsigned long features = getauxval(AT_HWCAP);
     return (features & HWCAP_CRC32) ? crc32c_hw : crc32c_sw;
+#elif defined(__s390x__) && defined(__linux__)
+#ifndef HWCAP_S390_VX
+#define HWCAP_S390_VX 2048
+#endif
+    unsigned long features = getauxval(AT_HWCAP);
+    return (features & HWCAP_S390_VX) ? crc32c_hw : crc32c_sw;
+#elif defined(__s390x__)
+    return crc32c_sw;
 #else
-    // AArch64, non-linux - TODO.
-#error Unhandled OS for AArch64.
+    // non-linux - TODO.
+#error Unhandled OS.
 #endif
 #else
     return crc32c_sw;

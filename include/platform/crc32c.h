@@ -21,7 +21,7 @@
 #include <cstdint>
 #include <string_view>
 
-#if FOLLY_X64 || FOLLY_AARCH64
+#if FOLLY_X64 || FOLLY_AARCH64 || defined(__s390x__)
 #define CB_CRC32_HW_SUPPORTED 1
 #endif
 

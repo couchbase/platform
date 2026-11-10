@@ -143,6 +143,19 @@ else ()
       set_source_files_properties(src/crc32c_hw_accel.cc
                                   PROPERTIES COMPILE_FLAGS -march=armv8-a+crc)
    endif()
+   if (CMAKE_SYSTEM_PROCESSOR STREQUAL "s390x")
+      # The vector code requires the Vector Extension Facility, which is
+      # part of the z14 baseline the whole build targets (see
+      # CouchbaseGccOptions.cmake in tlm). setup_crc32c() also checks
+      # HWCAP_S390_VX at runtime in case the kernel disabled it.
+      # -mzvector enables the vector language extensions used by
+      # <vecintrin.h>.
+      target_sources(platform PRIVATE src/crc32c_s390x.cc)
+      set_source_files_properties(src/crc32c_s390x.cc
+                                  PROPERTIES
+                                  COMPILE_FLAGS -mzvector
+                                  SKIP_PRECOMPILE_HEADERS ON)
+   endif()
    # To avoid feature (sse4.2) mismatch errors when compiling we should avoid
    # including the precompiled header in crc32c_sse4_2
    set_source_files_properties(src/crc32c_hw_accel.cc

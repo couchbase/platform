@@ -48,7 +48,7 @@ static constexpr size_t LongBlock = 8192;
 static constexpr size_t PatternSize = 1024 * 1024;
 /**
  * The maximum misalignment to test. 16 covers both the 8 byte alignment
- * used by the software and x86/AArch64 code and the 16 byte alignment used
+ * used by the software and x86/AArch64 code and the 16 byte blocks used
  * by the s390x vector code.
  */
 static constexpr size_t MaxOffset = 16;
