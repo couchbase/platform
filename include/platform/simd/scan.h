@@ -14,13 +14,18 @@
 
 #if FOLLY_X64
 #include "scan_sse42.h"
-#endif // FOLLY_X64
-
-#if FOLLY_AARCH64
+#elif FOLLY_AARCH64
 #include "scan_neon.h"
-#endif // FOLLY_AARCH64
+#else
+#include "scan_generic.h"
+#if !CB_SIMD_HAVE_GENERIC_BACKEND
+#error "No cb::simd backend available for this platform"
+#endif
+#endif
 
 namespace cb::simd {
+
+#if FOLLY_X64 || FOLLY_AARCH64
 
 /**
  * Reads 16 bytes of data, then matches all of the characters passed in as
@@ -57,5 +62,13 @@ inline int scan_lt_or_any_of_128bit(gsl::span<const unsigned char> data) {
     rv = detail::or_128bit(rv, detail::lt_128bit<LessThan>(bytes));
     return detail::scan_matches(rv);
 }
+
+#else
+
+// No dedicated backend for this platform; use the generic implementation
+using generic::scan_any_of_128bit;
+using generic::scan_lt_or_any_of_128bit;
+
+#endif // FOLLY_X64 || FOLLY_AARCH64
 
 } // namespace cb::simd
