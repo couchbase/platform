@@ -28,19 +28,12 @@ SOFTWARE.
 
 #include "JSON_checker.h"
 
-#include <folly/Portability.h>
+#include <platform/simd/scan.h>
+#include <simdutf.h>
 #include <algorithm>
 #include <array>
 #include <cstdlib>
 #include <cstring>
-
-#if FOLLY_X64 || FOLLY_AARCH64
-#define CB_JSON_CHECKER_VECTORIZED_SUPPORTED 1
-#include <platform/simd/scan.h>
-#include <simdutf.h>
-#else
-#define CB_JSON_CHECKER_VECTORIZED_SUPPORTED 0
-#endif
 
 #define __   -1     /* the universal error code */
 
@@ -459,8 +452,6 @@ static bool checkUTF8JSON(JSON_checker::Instance& jc,
     return finishUTF8JSON(jc);
 }
 
-#if CB_JSON_CHECKER_VECTORIZED_SUPPORTED
-
 /**
  * Reads 16 bytes of data and returns the number of bytes until the first
  * character which requires special handling in a JSON string.
@@ -723,8 +714,6 @@ static bool checkUTF8JSONVectorized(
     }
 }
 
-#endif // CB_JSON_CHECKER_VECTORIZED_SUPPORTED
-
 // Backwards compatible to avoid build breaks..
 bool checkUTF8JSON(const unsigned char* data, size_t size)
 {
@@ -742,12 +731,9 @@ JSON_checker::Validator::Validator(bool preferVectorized)
 }
 
 bool JSON_checker::Validator::validate(const uint8_t* data, size_t size) {
-#if CB_JSON_CHECKER_VECTORIZED_SUPPORTED
     if (preferVectorized) {
         return checkUTF8JSONVectorized(instance, data, size);
     }
-#endif // CB_JSON_CHECKER_VECTORIZED_SUPPORTED
-    (void)preferVectorized;
     return checkUTF8JSON(instance, data, size);
 }
 
@@ -761,11 +747,9 @@ bool JSON_checker::Validator::validate(std::string_view data) {
 
 bool JSON_checker::Validator::validateChunks(
         std::initializer_list<std::string_view> chunks) {
-#if CB_JSON_CHECKER_VECTORIZED_SUPPORTED
     if (preferVectorized) {
         return checkUTF8JSONVectorized(instance, chunks);
     }
-#endif // CB_JSON_CHECKER_VECTORIZED_SUPPORTED
     return checkUTF8JSON(instance, chunks);
 }
 

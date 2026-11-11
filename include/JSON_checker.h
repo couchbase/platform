@@ -79,7 +79,7 @@ namespace JSON_checker {
          * Construct a new instance.
          *
          * @param preferVectorized Set to true to enable a SIMD-enabled
-         *                         implementation (if available)
+         *                         implementation
          */
         Validator(bool preferVectorized = false);
 
