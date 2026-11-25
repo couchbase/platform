@@ -101,10 +101,6 @@ size_t cb::get_cpu_count() {
 #endif // WIN32
 }
 
-size_t cb::stripe_for_current_cpu(size_t numStripes) {
-    return folly::AccessSpreader<std::atomic>::cachedCurrent(numStripes);
-}
-
 size_t cb::get_num_last_level_cache() {
     return folly::CacheLocality::system().numCachesByLevel.back();
 }

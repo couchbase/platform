@@ -12,10 +12,33 @@
 
 #include <platform/sysinfo.h>
 
+#include <folly/concurrency/CacheLocality.h>
+
+#include <atomic>
 #include <vector>
 
 using CountFnType = size_t (*)();
 using IndexFnType = size_t (*)(size_t);
+
+namespace cb {
+/**
+ * Get a (potentially cached) stripe index for the current core.
+ * One or more cores may be mapped to a given stripe; if numStripes
+ * is equal to the number of cores they will be mapped 1-to-1, if there
+ * are fewer stripes than cores, multiple cores will share a stripe.
+ * See folly::AccessSpreader for core to stripe allocation logic.
+ *
+ * Defined inline as it is the default IndexFn of CoreStore: the lookup (a
+ * thread-local cached cpu id and a table lookup) is then inlined into
+ * CoreStore::get() rather than being an out-of-line call on every access.
+ *
+ * @param numStripes number of stripes
+ * @return stripe index for the current cpu core, < numStripes
+ */
+inline size_t stripe_for_current_cpu(size_t numStripes) {
+    return folly::AccessSpreader<std::atomic>::cachedCurrent(numStripes);
+}
+} // namespace cb
 
 /**
  * Store T to an element associated with the current "core" (cb::get_cpu_index)
@@ -35,7 +58,9 @@ using IndexFnType = size_t (*)(size_t);
  * @tparam IndexFn A function ptr to a function to get the current cpu index.
  *                 This allows us to test environment specifics/changes by
  *                 injecting interesting values. Takes a size_t parameter that
- *                 should correspond to the number of available shards.
+ *                 should correspond to the number of available shards and
+ *                 must return a value less than it: CoreStore::get() does
+ *                 not bounds check the result.
  */
 template <typename T,
           CountFnType CountFn = cb::get_cpu_count,
@@ -49,7 +74,9 @@ public:
     }
 
     T& get() {
-        return coreArray.at(IndexFn(coreArray.size()));
+        // IndexFn guarantees a result < numStripes, so no bounds check (and
+        // no throw path) is needed on this hot path.
+        return coreArray[IndexFn(coreArray.size())];
     }
 
     [[nodiscard]] size_t size() const {

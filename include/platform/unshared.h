@@ -44,7 +44,11 @@ enum class MonoIndex : std::size_t {
  *
  * The precise read works by clearing all of the deltas, and updating the
  * estimate. Since clearing the deltas is not a single atomic operation, the
- * precise value is still not a point-in-time snapshot.
+ * precise value is still not a point-in-time snapshot. The cleared deltas are
+ * applied to the estimate once at the end of the read (rather than once per
+ * core) so a concurrent estimate read may briefly observe a value lower than
+ * it would otherwise; the difference is within the documented drift of
+ * NUM_CPUS x threshold.
  *
  * Additionally, an interleaved sequence of Decrement(Core-1), GetPrecise,
  * Increment(Core-2) could leave the internal estimate negative.
@@ -147,21 +151,12 @@ public:
      */
     Integer getPrecise(Index index = Index::Default) const {
         const auto i = static_cast<std::size_t>(index);
-        // We will go over all the core-locals and update the estimate with the
-        // deltas. Keeping the last returned value from estimates[i].fetch_add
-        // means we don't have to have a separate estimate[i].load() at the
-        // function return, as we can just return this.
-        Integer latestEstimate{};
+        Integer cleared{};
         for (auto& core : coreDeltas) {
-            auto& deltas = *core.get();
-            auto clearedDelta = deltas[i].exchange(0);
-            latestEstimate =
-                    estimates->values[i].fetch_add(clearedDelta) + clearedDelta;
-            if constexpr (Count > 1) {
-                estimates->sum.fetch_add(clearedDelta);
-            }
+            cleared += clearDelta((*core.get())[i]);
         }
-        return std::max(Integer{}, latestEstimate);
+        addToEstimateSum(cleared);
+        return std::max(Integer{}, addToEstimate(i, cleared));
     }
 
     /**
@@ -178,14 +173,25 @@ public:
 
     /**
      * Updates the estimates of all elements, by clearing the core-local deltas,
-     * and returns the sum of all estimates after the update.
+     * and returns the sum of all estimates after the update. Each core's
+     * cache line is visited once for all elements.
      * @return the sum of the updated estimates
      */
     Integer getPreciseSum() const {
-        Integer sum{};
-        for (std::size_t i = 0; i < Count; i++) {
-            sum += getPrecise(static_cast<Index>(i));
+        std::array<Integer, Count> cleared{};
+        for (auto& core : coreDeltas) {
+            auto& deltas = *core.get();
+            for (std::size_t i = 0; i < Count; i++) {
+                cleared[i] += clearDelta(deltas[i]);
+            }
         }
+        Integer sum{};
+        Integer totalCleared{};
+        for (std::size_t i = 0; i < Count; i++) {
+            sum += std::max(Integer{}, addToEstimate(i, cleared[i]));
+            totalCleared += cleared[i];
+        }
+        addToEstimateSum(totalCleared);
         return std::max(Integer{}, sum);
     }
 
@@ -207,6 +213,46 @@ private:
      * Storage for the require number of counters.
      */
     using Array = std::array<cb::RelaxedAtomic<Integer>, Count>;
+
+    /**
+     * Clear a single core-local delta. Idle cores (delta of zero) are only
+     * read, not written, so their cache line is not taken from them.
+     * @param delta the core-local delta to clear
+     * @return the value cleared
+     */
+    static Integer clearDelta(cb::RelaxedAtomic<Integer>& delta) {
+        if (delta.load() == 0) {
+            return Integer{};
+        }
+        return delta.exchange(0);
+    }
+
+    /**
+     * Add the given cleared delta to the estimate for an element. The caller
+     * must also add it to the sum of estimates (see addToEstimateSum).
+     * @param i the element to update
+     * @param cleared the total of the deltas cleared for the element
+     * @return the updated estimate
+     */
+    Integer addToEstimate(std::size_t i, Integer cleared) const {
+        if (cleared == 0) {
+            return estimates->values[i].load();
+        }
+        return estimates->values[i].fetch_add(cleared) + cleared;
+    }
+
+    /**
+     * Add the given cleared deltas to the sum of estimates, which is only
+     * maintained when there is more than one counter.
+     * @param cleared the total of the deltas cleared for all elements
+     */
+    void addToEstimateSum(Integer cleared) const {
+        if constexpr (Count > 1) {
+            if (cleared != 0) {
+                estimates->sum.fetch_add(cleared);
+            }
+        }
+    }
 
     /**
      * The core-local deltas of all counters, each core's on its own cache
