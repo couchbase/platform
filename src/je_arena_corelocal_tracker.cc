@@ -9,8 +9,8 @@
  */
 
 #include "relaxed_atomic.h"
-#include <folly/lang/Aligned.h>
 #include <gsl/gsl-lite.hpp>
+#include <platform/cacheline_aligned.h>
 #include <platform/corestore.h>
 #include <platform/je_arena_corelocal_tracker.h>
 #include <platform/non_negative_counter.h>
@@ -28,7 +28,7 @@ struct ClientData {
 };
 
 // The client counters are stored cache-aligned, with one per client.
-static std::array<folly::cacheline_aligned<ClientData>, ArenaMallocMaxClients>
+static std::array<CachelineAligned<ClientData>, ArenaMallocMaxClients>
         clientData;
 
 void JEArenaCoreLocalTracker::clientRegistered(const ArenaMallocClient& client,

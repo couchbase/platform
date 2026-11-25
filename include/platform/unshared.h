@@ -10,8 +10,8 @@
 
 #pragma once
 
-#include <folly/lang/Aligned.h>
 #include <gsl/gsl-lite.hpp>
+#include <platform/cacheline_aligned.h>
 #include <platform/corestore.h>
 #include <relaxed_atomic.h>
 #include <array>
@@ -109,9 +109,9 @@ public:
         // Check if we need to update the estimates.
         if (std::abs(newDelta) > coreThreshold) {
             auto clearedDelta = delta.exchange(0);
-            estimates[i].fetch_add(clearedDelta);
+            estimates->values[i].fetch_add(clearedDelta);
             if constexpr (Count > 1) {
-                sumOfEstimates.fetch_add(clearedDelta);
+                estimates->sum.fetch_add(clearedDelta);
             }
         }
     }
@@ -133,8 +133,9 @@ public:
      * @return the current estimate
      */
     Integer getEstimate(Index index = Index::Default) const {
-        return std::max(Integer{},
-                        estimates[static_cast<std::size_t>(index)].load());
+        return std::max(
+                Integer{},
+                estimates->values[static_cast<std::size_t>(index)].load());
     }
 
     /**
@@ -155,9 +156,9 @@ public:
             auto& deltas = *core.get();
             auto clearedDelta = deltas[i].exchange(0);
             latestEstimate =
-                    estimates[i].fetch_add(clearedDelta) + clearedDelta;
+                    estimates->values[i].fetch_add(clearedDelta) + clearedDelta;
             if constexpr (Count > 1) {
-                sumOfEstimates.fetch_add(clearedDelta);
+                estimates->sum.fetch_add(clearedDelta);
             }
         }
         return std::max(Integer{}, latestEstimate);
@@ -170,9 +171,9 @@ public:
      */
     Integer getEstimateSum() const {
         if constexpr (Count > 1) {
-            return std::max(Integer{}, sumOfEstimates.load());
+            return std::max(Integer{}, estimates->sum.load());
         }
-        return std::max(Integer{}, estimates[0].load());
+        return std::max(Integer{}, estimates->values[0].load());
     }
 
     /**
@@ -196,8 +197,9 @@ public:
             auto& deltas = *core.get();
             std::fill(deltas.begin(), deltas.end(), Integer{});
         }
-        std::fill(estimates.begin(), estimates.end(), Integer{});
-        sumOfEstimates.reset();
+        std::fill(
+                estimates->values.begin(), estimates->values.end(), Integer{});
+        estimates->sum.reset();
     }
 
 private:
@@ -207,27 +209,37 @@ private:
     using Array = std::array<cb::RelaxedAtomic<Integer>, Count>;
 
     /**
-     * The core-local deltas of all counters.
+     * The core-local deltas of all counters, each core's on its own cache
+     * line.
      * Marked mutable so we can getPrecise on a const object while also updating
      * the estimates.
      */
-    mutable CoreStore<folly::cacheline_aligned<Array>, CountFn, IndexFn>
-            coreDeltas{};
-    /**
-     * The current estimates of all counters.
-     * Mutable for the reason given above.
-     */
-    mutable Array estimates{};
-    /**
-     * The sum of all estimates.
-     * Mutable for the reason given above.
-     * NOTE: This member is unused when the number of counters is 1.
-     */
-    mutable cb::RelaxedAtomic<Integer> sumOfEstimates{};
+    mutable CoreStore<CachelineAligned<Array>, CountFn, IndexFn> coreDeltas{};
     /**
      * The threshold for the core-local deltas for all counters.
+     * Read (with coreDeltas) on every add, so kept apart from the estimates.
      */
     cb::RelaxedAtomic<Integer> coreThreshold{};
+    /**
+     * The values written when a delta is flushed or a precise read is made.
+     */
+    struct Estimates {
+        /**
+         * The current estimates of all counters.
+         */
+        Array values{};
+        /**
+         * The sum of all estimates.
+         * NOTE: This member is unused when the number of counters is 1.
+         */
+        cb::RelaxedAtomic<Integer> sum{};
+    };
+    /**
+     * The estimates, mutable for the reason given above.
+     * They are written by every core, so they are on their own cache line to
+     * avoid invalidating the read-mostly members above in other cores' caches.
+     */
+    mutable CachelineAligned<Estimates> estimates{};
 };
 
 /**
