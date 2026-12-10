@@ -133,6 +133,7 @@ static bool search_file(pid_t pid, const std::filesystem::path& file) {
                 file, [&found, &textual](const auto& parts) {
                     if (!parts.empty() && parts.front() == textual) {
                         found = true;
+                        return false;
                     }
                     return true;
                 });
