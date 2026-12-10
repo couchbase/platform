@@ -36,5 +36,15 @@ void setTraceCallback(std::function<void(std::string_view)> cb);
  * @return The duration in microseconds
  */
 std::chrono::microseconds ticks_to_microseconds(uint64_t ticks, long user_hz);
+
+/**
+ * Calculate available CPU percentage (100 per full core) from cgroup quota
+ * and period values using overflow-safe integer arithmetic.
+ *
+ * @param quota The CPU quota in microseconds
+ * @param period The CPU period in microseconds
+ * @return The available CPU percentage, or 0 if period is 0
+ */
+size_t calculate_cpu_quota_percent(uint64_t quota, uint64_t period);
 } // namespace priv
 } // namespace cb::cgroup

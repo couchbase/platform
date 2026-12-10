@@ -468,3 +468,22 @@ TEST(CGroupHelpers, TicksToMicroseconds) {
     EXPECT_EQ(333'333'333'333'336'666LL,
               ticks_to_microseconds(100'000'000'000'001ULL, 300).count());
 }
+
+TEST(CGroupHelpers, CalculateCpuQuotaPercent) {
+    using cb::cgroup::priv::calculate_cpu_quota_percent;
+    EXPECT_EQ(0, calculate_cpu_quota_percent(100'000, 0));
+    EXPECT_EQ(250, calculate_cpu_quota_percent(250'000, 100'000));
+    EXPECT_EQ(50, calculate_cpu_quota_percent(50'000, 100'000));
+    // Exceeds signed 32-bit int max
+    EXPECT_EQ(3'000'000'000ULL,
+              calculate_cpu_quota_percent(30'000'000'000ULL, 1'000));
+    // Exceeds UINT64_MAX / 100
+    constexpr uint64_t huge_period = 1'000'000'000'000'000'000ULL;
+    EXPECT_EQ(150,
+              calculate_cpu_quota_percent(huge_period + (huge_period / 2),
+                                          huge_period));
+    // remainder * 100 overflows; the approximation must not round up to
+    // the next whole percent (exact answer is 99)
+    constexpr uint64_t odd_period = 10'000'000'000'000'000'099ULL;
+    EXPECT_EQ(99, calculate_cpu_quota_percent(odd_period - 1, odd_period));
+}

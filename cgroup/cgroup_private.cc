@@ -14,6 +14,7 @@
 #include <platform/dirutils.h>
 #include <platform/split_string.h>
 #include <unistd.h>
+#include <algorithm>
 #include <charconv>
 #include <deque>
 #include <filesystem>
@@ -55,6 +56,28 @@ std::chrono::microseconds ticks_to_microseconds(uint64_t ticks, long user_hz) {
     const auto remainder = ticks % hz;
     return std::chrono::microseconds{(seconds * usec_per_sec) +
                                      ((remainder * usec_per_sec) / hz)};
+}
+
+size_t calculate_cpu_quota_percent(uint64_t quota, uint64_t period) {
+    if (period == 0) {
+        return 0;
+    }
+    constexpr uint64_t percent_scale = 100ULL;
+    if (quota <= std::numeric_limits<uint64_t>::max() / percent_scale) {
+        return static_cast<size_t>((quota * percent_scale) / period);
+    }
+    const auto whole = quota / period;
+    const auto remainder = quota % period;
+    // remainder < period, so the fractional part is in [0, 99]. When
+    // remainder * 100 would overflow, divide by a truncated period / 100
+    // instead; that may round up to 100, so clamp it to keep the result
+    // below the next whole percent.
+    const auto fractional =
+            (remainder <= std::numeric_limits<uint64_t>::max() / percent_scale)
+                    ? (remainder * percent_scale) / period
+                    : std::min(remainder / (period / percent_scale),
+                               percent_scale - 1);
+    return static_cast<size_t>((whole * percent_scale) + fractional);
 }
 
 struct MountEntry {
@@ -461,8 +484,8 @@ protected:
             cb::io::tokenizeFileLineByLine(
                     fname, [&num, period](const auto& parts) {
                         if (!parts.empty() && parts[0] != "-1") {
-                            auto val = stouint64(parts[0]);
-                            num = int((val * 100.0) / period);
+                            const auto quota = stouint64(parts[0]);
+                            num = calculate_cpu_quota_percent(quota, period);
                         }
                         return true;
                     });
@@ -661,14 +684,9 @@ protected:
             size_t num = 0;
             cb::io::tokenizeFileLineByLine(file, [&num](const auto& parts) {
                 if (parts.size() > 1 && parts[0] != "max") {
-                    auto v = stouint64(parts[0]);
-                    auto p = stouint64(parts[1]);
-                    if (p != 0) {
-                        // we don't want to divide by zero (but getting 0
-                        // would mean that the file is corrupt, but the
-                        // analyzer tools don't know that)
-                        num = int((v * 100.0) / p);
-                    }
+                    const auto quota = stouint64(parts[0]);
+                    const auto period = stouint64(parts[1]);
+                    num = calculate_cpu_quota_percent(quota, period);
                 }
                 return true;
             });
