@@ -196,6 +196,130 @@ static std::optional<std::filesystem::path> find_cgroup_path(
     return {};
 }
 
+/**
+ * A single line from /proc/<pid>/cgroup, which has the format
+ * "hierarchy-ID:controller-list:cgroup-path" (see cgroups(7)).
+ */
+struct ProcCgroupEntry {
+    /** The hierarchy ID ("0" for the cgroup v2 unified hierarchy) */
+    std::string hierarchy;
+    /** Comma separated list of controllers (empty for cgroup v2) */
+    std::string controllers;
+    /** The cgroup path relative to the hierarchy's mount point */
+    std::string path;
+};
+
+/**
+ * Parse /proc/<pid>/cgroup entries to use as a fast-path hint before
+ * falling back to a full BFS traversal of cgroup mount points.
+ *
+ * @param root Optional root directory prefix for unit tests
+ * @param pid The process ID to inspect
+ * @return Parsed entries, or empty if the file is unavailable
+ */
+static std::vector<ProcCgroupEntry> parse_proc_cgroup(const std::string& root,
+                                                      pid_t pid) {
+    std::vector<ProcCgroupEntry> entries;
+    const auto file = std::filesystem::path(root.empty() ? "/" : root) /
+                      "proc" / std::to_string(pid) / "cgroup";
+    if (!file_exists(file)) {
+        return entries;
+    }
+
+    if (traceCallback) {
+        traceCallback(fmt::format("Parsing {}", file.generic_string()));
+    }
+
+    try {
+        cb::io::tokenizeFileLineByLine(
+                file,
+                [&entries](const auto& parts) {
+                    if (parts.size() < 3) {
+                        return true;
+                    }
+                    std::string path(parts[2]);
+                    for (size_t idx = 3; idx < parts.size(); ++idx) {
+                        path.push_back(':');
+                        path.append(parts[idx]);
+                    }
+                    entries.push_back({std::string(parts[0]),
+                                       std::string(parts[1]),
+                                       std::move(path)});
+                    return true;
+                },
+                ':');
+    } catch (const std::exception& exception) {
+        if (traceCallback) {
+            traceCallback(
+                    fmt::format("Exception occurred while reading \"{}\": {}",
+                                file.generic_string(),
+                                exception.what()));
+        }
+        entries.clear();
+    }
+
+    return entries;
+}
+
+/**
+ * Try to locate the cgroup directory for a mount point directly using
+ * entries from /proc/<pid>/cgroup.
+ *
+ * @param mount The cgroup mount point entry
+ * @param proc_entries Parsed /proc/<pid>/cgroup entries
+ * @param pid The process ID to verify in cgroup.procs
+ * @return The cgroup directory if verified, or std::nullopt on miss
+ */
+static std::optional<std::filesystem::path> find_cgroup_path_from_proc(
+        const MountEntry& mount,
+        const std::vector<ProcCgroupEntry>& proc_entries,
+        pid_t pid) {
+    const auto mount_options = cb::string::split(mount.option, ',');
+
+    for (const auto& entry : proc_entries) {
+        bool match = false;
+        if (mount.type == MountEntry::Version::V2) {
+            match = (entry.hierarchy == "0" && entry.controllers.empty());
+        } else if (!entry.controllers.empty()) {
+            const auto controllers = cb::string::split(entry.controllers, ',');
+            for (const auto& controller : controllers) {
+                for (const auto& opt : mount_options) {
+                    if (controller == opt) {
+                        match = true;
+                        break;
+                    }
+                }
+                if (match) {
+                    break;
+                }
+            }
+        }
+
+        if (!match) {
+            continue;
+        }
+
+        std::string_view relative = entry.path;
+        while (!relative.empty() && relative.front() == '/') {
+            relative.remove_prefix(1);
+        }
+
+        const auto candidate =
+                relative.empty() ? mount.path : (mount.path / relative);
+        const auto procs_file = candidate / "cgroup.procs";
+        if (file_exists(procs_file) && search_file(pid, procs_file)) {
+            if (traceCallback) {
+                traceCallback(fmt::format("Found it via /proc/{}/cgroup in {}",
+                                          pid,
+                                          procs_file.generic_string()));
+            }
+            return candidate;
+        }
+    }
+
+    return {};
+}
+
 struct MemoryStatFields {
     size_t cache = 0;
     size_t active_file = 0;
@@ -729,6 +853,7 @@ protected:
 
 std::unique_ptr<ControlGroup> make_control_group(std::string root, pid_t pid) {
     auto mounts = priv::parse_proc_mounts(root);
+    const auto proc_entries = priv::parse_proc_cgroup(root, pid);
 
     auto ret = std::make_unique<ControlGroupV1>(root.empty() ? "/" : root);
     if (traceCallback) {
@@ -736,7 +861,10 @@ std::unique_ptr<ControlGroup> make_control_group(std::string root, pid_t pid) {
     }
     for (const auto& mp : mounts) {
         if (mp.type == priv::MountEntry::Version::V1) {
-            auto path = find_cgroup_path(mp.path, pid);
+            auto path = find_cgroup_path_from_proc(mp, proc_entries, pid);
+            if (!path) {
+                path = find_cgroup_path(mp.path, pid);
+            }
             if (path) {
                 ret->add_entry(*path, mp.option);
             }
@@ -753,7 +881,10 @@ std::unique_ptr<ControlGroup> make_control_group(std::string root, pid_t pid) {
     }
     for (const auto& mp : mounts) {
         if (mp.type == priv::MountEntry::Version::V2) {
-            auto path = find_cgroup_path(mp.path, pid);
+            auto path = find_cgroup_path_from_proc(mp, proc_entries, pid);
+            if (!path) {
+                path = find_cgroup_path(mp.path, pid);
+            }
             if (path) {
                 return std::unique_ptr<ControlGroup>{
                         new ControlGroupV2(root.empty() ? "/" : root, *path)};

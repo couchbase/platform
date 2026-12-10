@@ -14,6 +14,8 @@
 #include <folly/portability/GTest.h>
 #include <nlohmann/json.hpp>
 #include <filesystem>
+#include <fstream>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 
@@ -565,4 +567,133 @@ TEST(CGroupHelpers, FileExistsNoThrow) {
         EXPECT_NO_THROW(
                 EXPECT_FALSE(file_exists(tmp_dir.path() / "blocked_file")));
     }
+}
+
+namespace {
+/**
+ * A temporary directory used as the root of a mocked cgroup filesystem
+ * (proc/mounts, proc/<pid>/cgroup and the cgroup hierarchy itself).
+ */
+class TempCgroupRoot : public TempDirectory {
+public:
+    explicit TempCgroupRoot(std::string_view suffix)
+        : TempDirectory("cgroup_test_" + std::string(suffix)) {
+    }
+
+    /**
+     * Create (or overwrite) a file below the root with the given content.
+     *
+     * @param rel_path The path of the file relative to the root
+     * @param content The content to write
+     * @throws std::runtime_error if the file could not be written
+     */
+    void write_file(const std::filesystem::path& rel_path,
+                    std::string_view content) const {
+        const auto full = path() / rel_path;
+        std::filesystem::create_directories(full.parent_path());
+        std::ofstream out(full);
+        out << content;
+        out.close();
+        if (!out) {
+            throw std::runtime_error("Failed to write " +
+                                     full.generic_string());
+        }
+    }
+
+    /**
+     * Create a ControlGroup instance for pid 42 using the mocked root.
+     *
+     * @param used_bfs Set to true if the BFS fallback was used to locate
+     *                 the cgroup directory
+     * @return The ControlGroup instance
+     */
+    std::unique_ptr<ControlGroup> make_control_group(bool& used_bfs) const {
+        used_bfs = false;
+        ControlGroup::setTraceCallback([&used_bfs](std::string_view msg) {
+            if (msg.find("Try to locate my pid") != std::string_view::npos) {
+                used_bfs = true;
+            }
+        });
+        auto ret = cb::cgroup::priv::make_control_group(path().generic_string(),
+                                                        pid_t{42});
+        ControlGroup::setTraceCallback({});
+        return ret;
+    }
+};
+} // namespace
+
+TEST(ProcCgroupFastPath, V2DirectLookupAvoidsBfs) {
+    TempCgroupRoot mock("v2_fast");
+    mock.write_file("proc/mounts", "cgroup2 /sys/fs/cgroup cgroup2 rw 0 0\n");
+    mock.write_file("proc/42/cgroup", "0::/nested/service.slice\n");
+    mock.write_file("sys/fs/cgroup/nested/service.slice/cgroup.procs",
+                    "10\n42\n99\n");
+    mock.write_file("sys/fs/cgroup/nested/service.slice/memory.max",
+                    "1048576\n");
+
+    bool used_bfs = false;
+    auto cg = mock.make_control_group(used_bfs);
+
+    EXPECT_FALSE(used_bfs);
+    EXPECT_EQ(ControlGroup::Version::V2, cg->get_version());
+    EXPECT_EQ(1048576, cg->get_max_memory());
+}
+
+TEST(ProcCgroupFastPath, V2OverlayMissFallsBackToBfs) {
+    TempCgroupRoot mock("v2_fallback");
+    mock.write_file("proc/mounts", "cgroup2 /sys/fs/cgroup cgroup2 rw 0 0\n");
+    mock.write_file("proc/42/cgroup", "0::/docker/nonexistent_overlay\n");
+    mock.write_file("sys/fs/cgroup/cgroup.procs", "42\n");
+    mock.write_file("sys/fs/cgroup/memory.max", "2097152\n");
+
+    bool used_bfs = false;
+    auto cg = mock.make_control_group(used_bfs);
+
+    EXPECT_TRUE(used_bfs);
+    EXPECT_EQ(ControlGroup::Version::V2, cg->get_version());
+    EXPECT_EQ(2097152, cg->get_max_memory());
+}
+
+TEST(ProcCgroupFastPath, V1DirectLookupAvoidsBfs) {
+    TempCgroupRoot mock("v1_fast");
+    mock.write_file("proc/mounts",
+                    "cgroup /sys/fs/cgroup/memory cgroup rw,memory 0 0\n"
+                    "cgroup /sys/fs/cgroup/cpu cgroup rw,cpu,cpuacct 0 0\n");
+    mock.write_file("proc/42/cgroup",
+                    "4:memory:/nested/mem\n"
+                    "5:cpu,cpuacct:/nested/cpu\n");
+    mock.write_file("sys/fs/cgroup/memory/nested/mem/cgroup.procs", "42\n");
+    mock.write_file("sys/fs/cgroup/memory/nested/mem/memory.limit_in_bytes",
+                    "4194304\n");
+    mock.write_file("sys/fs/cgroup/cpu/nested/cpu/cgroup.procs", "42\n");
+    mock.write_file("sys/fs/cgroup/cpu/nested/cpu/cpu.cfs_period_us",
+                    "100000\n");
+    mock.write_file("sys/fs/cgroup/cpu/nested/cpu/cpu.cfs_quota_us",
+                    "150000\n");
+
+    bool used_bfs = false;
+    auto cg = mock.make_control_group(used_bfs);
+
+    EXPECT_FALSE(used_bfs);
+    EXPECT_EQ(ControlGroup::Version::V1, cg->get_version());
+    EXPECT_EQ(4194304, cg->get_max_memory());
+    EXPECT_EQ(150, cg->get_available_cpu());
+}
+
+TEST(ProcCgroupFastPath, V1OverlayMissFallsBackToBfs) {
+    TempCgroupRoot mock("v1_fallback");
+    mock.write_file("proc/mounts",
+                    "cgroup /sys/fs/cgroup/memory cgroup rw,memory 0 0\n");
+    // The path reported in /proc/<pid>/cgroup doesn't exist below the
+    // mount point (e.g. a container without a cgroup namespace)
+    mock.write_file("proc/42/cgroup", "4:memory:/docker/nonexistent\n");
+    mock.write_file("sys/fs/cgroup/memory/cgroup.procs", "42\n");
+    mock.write_file("sys/fs/cgroup/memory/memory.limit_in_bytes", "8388608\n");
+
+    bool used_bfs = false;
+    auto cg = mock.make_control_group(used_bfs);
+
+    EXPECT_TRUE(used_bfs);
+    EXPECT_EQ(ControlGroup::Version::V1, cg->get_version());
+    EXPECT_EQ(8388608, cg->get_max_memory());
 }
