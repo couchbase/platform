@@ -450,3 +450,21 @@ INSTANTIATE_TEST_SUITE_P(CGroupsTest,
                          [](const auto& info) {
                              return "V" + std::to_string(int(info.param));
                          });
+
+TEST(CGroupHelpers, TicksToMicroseconds) {
+    using cb::cgroup::priv::ticks_to_microseconds;
+    EXPECT_EQ(1'000'000, ticks_to_microseconds(100, 100).count());
+    EXPECT_EQ(1'000'000, ticks_to_microseconds(250, 250).count());
+    EXPECT_EQ(1'000'000, ticks_to_microseconds(300, 300).count());
+    EXPECT_EQ(1'000'000, ticks_to_microseconds(1200, 1200).count());
+    EXPECT_EQ(500'000, ticks_to_microseconds(150, 300).count());
+    EXPECT_EQ(0, ticks_to_microseconds(100, 0).count());
+    EXPECT_EQ(0, ticks_to_microseconds(100, -1).count());
+    EXPECT_EQ(20'000'000'000'000LL,
+              ticks_to_microseconds(2'000'000'000ULL, 100).count());
+    // Tick counts above UINT64_MAX / 1'000'000 take the overflow-safe path
+    EXPECT_EQ(1'000'000'000'001'230'000LL,
+              ticks_to_microseconds(100'000'000'000'123ULL, 100).count());
+    EXPECT_EQ(333'333'333'333'336'666LL,
+              ticks_to_microseconds(100'000'000'000'001ULL, 300).count());
+}

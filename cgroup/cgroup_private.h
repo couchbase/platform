@@ -10,6 +10,8 @@
 
 #pragma once
 #include <unistd.h>
+#include <chrono>
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <string>
@@ -24,5 +26,15 @@ std::unique_ptr<ControlGroup> make_control_group(std::string root = "",
                                                  pid_t pid = getpid());
 
 void setTraceCallback(std::function<void(std::string_view)> cb);
+
+/**
+ * Convert CPU ticks in USER_HZ units to microseconds without losing
+ * precision when USER_HZ does not evenly divide 1000.
+ *
+ * @param ticks The tick count read from cgroup accounting files
+ * @param user_hz The system clock ticks per second (sysconf(_SC_CLK_TCK))
+ * @return The duration in microseconds
+ */
+std::chrono::microseconds ticks_to_microseconds(uint64_t ticks, long user_hz);
 } // namespace priv
 } // namespace cb::cgroup

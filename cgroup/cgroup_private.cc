@@ -17,6 +17,7 @@
 #include <charconv>
 #include <deque>
 #include <filesystem>
+#include <limits>
 #include <optional>
 #include <string>
 #include <vector>
@@ -39,6 +40,21 @@ uint64_t stouint64(std::string_view view) {
     }
     (void)ptr;
     return 0;
+}
+
+std::chrono::microseconds ticks_to_microseconds(uint64_t ticks, long user_hz) {
+    if (user_hz <= 0) {
+        return std::chrono::microseconds{0};
+    }
+    const auto hz = static_cast<uint64_t>(user_hz);
+    constexpr uint64_t usec_per_sec = 1'000'000ULL;
+    if (ticks <= std::numeric_limits<uint64_t>::max() / usec_per_sec) {
+        return std::chrono::microseconds{(ticks * usec_per_sec) / hz};
+    }
+    const auto seconds = ticks / hz;
+    const auto remainder = ticks % hz;
+    return std::chrono::microseconds{(seconds * usec_per_sec) +
+                                     ((remainder * usec_per_sec) / hz)};
 }
 
 struct MountEntry {
@@ -221,13 +237,11 @@ public:
                             // the USER_HZ variable (for some weird reason).
                             // This value is typically set to 100
                             if (parts.front() == "user") {
-                                stats.user = std::chrono::microseconds{
-                                        stouint64(parts[1]) * (1000 / user_hz) *
-                                        1000};
+                                stats.user = ticks_to_microseconds(
+                                        stouint64(parts[1]), user_hz);
                             } else if (parts.front() == "system") {
-                                stats.system = std::chrono::microseconds{
-                                        stouint64(parts[1]) * (1000 / user_hz) *
-                                        1000};
+                                stats.system = ticks_to_microseconds(
+                                        stouint64(parts[1]), user_hz);
                             }
                             return true;
                         });
