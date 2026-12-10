@@ -99,7 +99,7 @@ void ControlGroup::setTraceCallback(std::function<void(std::string_view)> cb) {
 
 std::optional<PressureData> ControlGroup::get_pressure_data_from_file(
         const std::filesystem::path& file, PressureType type, bool global) {
-    if (!exists(file)) {
+    if (!priv::file_exists(file)) {
         return {};
     }
 

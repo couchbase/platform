@@ -33,6 +33,11 @@ void setTraceCallback(std::function<void(std::string_view)> cb) {
     traceCallback = std::move(cb);
 }
 
+bool file_exists(const std::filesystem::path& path) noexcept {
+    std::error_code ec;
+    return std::filesystem::exists(path, ec) && !ec;
+}
+
 uint64_t stouint64(std::string_view view) {
     uint64_t ret;
     auto [ptr, ec] = std::from_chars(view.begin(), view.end(), ret);
@@ -166,10 +171,9 @@ static std::optional<std::filesystem::path> find_cgroup_path(
         auto path = paths.front();
         paths.pop_front();
 
-        std::error_code ec;
-        if (exists(path, ec)) {
+        if (file_exists(path)) {
             auto file = path / "cgroup.procs";
-            if (exists(file, ec) && search_file(pid, file)) {
+            if (file_exists(file) && search_file(pid, file)) {
                 if (traceCallback) {
                     traceCallback(fmt::format("Found it in {}",
                                               file.generic_string()));
@@ -177,6 +181,7 @@ static std::optional<std::filesystem::path> find_cgroup_path(
                 return path;
             }
 
+            std::error_code ec;
             for (const auto& p :
                  std::filesystem::directory_iterator(path, ec)) {
                 if (is_directory(p, ec) && !is_symlink(p, ec)) {
@@ -245,7 +250,7 @@ public:
 
         if (cpuacct) {
             auto fname = *cpuacct / "cpuacct.stat";
-            if (exists(fname)) {
+            if (file_exists(fname)) {
                 if (traceCallback) {
                     traceCallback(fmt::format("Try to read {}",
                                               fname.generic_string()));
@@ -270,7 +275,7 @@ public:
                         });
             }
             fname = *cpuacct / "cpuacct.usage";
-            if (exists(fname)) {
+            if (file_exists(fname)) {
                 if (traceCallback) {
                     traceCallback(fmt::format("Try to read {}",
                                               fname.generic_string()));
@@ -291,7 +296,7 @@ public:
 
         if (cpu) {
             auto fname = *cpu / "cpu.stat";
-            if (exists(fname)) {
+            if (file_exists(fname)) {
                 if (traceCallback) {
                     traceCallback(fmt::format("Try to read {}",
                                               fname.generic_string()));
@@ -332,7 +337,7 @@ public:
         }
 
         auto fname = *memory / "memory.limit_in_bytes";
-        if (exists(fname)) {
+        if (file_exists(fname)) {
             if (traceCallback) {
                 traceCallback(
                         fmt::format("Try to read {}", fname.generic_string()));
@@ -358,7 +363,7 @@ public:
         }
 
         auto fname = *memory / "memory.usage_in_bytes";
-        if (exists(fname)) {
+        if (file_exists(fname)) {
             if (traceCallback) {
                 traceCallback(
                         fmt::format("Try to read {}", fname.generic_string()));
@@ -384,7 +389,7 @@ public:
         }
 
         auto fname = *memory / "memory.stat";
-        if (exists(fname)) {
+        if (file_exists(fname)) {
             size_t cache = 0;
             cb::io::tokenizeFileLineByLine(fname, [&cache](const auto& parts) {
                 if (parts.size() > 1 && parts[0] == "cache") {
@@ -404,7 +409,7 @@ public:
         }
 
         auto fname = *memory / "memory.stat";
-        if (exists(fname)) {
+        if (file_exists(fname)) {
             size_t activeFile = 0;
             cb::io::tokenizeFileLineByLine(
                     fname, [&activeFile](const auto& parts) {
@@ -425,7 +430,7 @@ public:
         }
 
         auto fname = *memory / "memory.stat";
-        if (exists(fname)) {
+        if (file_exists(fname)) {
             size_t inactiveFile = 0;
             cb::io::tokenizeFileLineByLine(
                     fname, [&inactiveFile](const auto& parts) {
@@ -456,7 +461,7 @@ protected:
 
         auto fname = *cpu / "cpu.cfs_period_us";
         size_t period = 100000;
-        if (exists(fname)) {
+        if (file_exists(fname)) {
             if (traceCallback) {
                 traceCallback(
                         fmt::format("Try to read {}", fname.generic_string()));
@@ -475,7 +480,7 @@ protected:
         }
 
         fname = *cpu / "cpu.cfs_quota_us";
-        if (exists(fname)) {
+        if (file_exists(fname)) {
             if (traceCallback) {
                 traceCallback(
                         fmt::format("Try to read {}", fname.generic_string()));
@@ -525,7 +530,7 @@ public:
         CpuStat stats;
 
         auto file = directory / "cpu.stat";
-        if (exists(file)) {
+        if (file_exists(file)) {
             if (traceCallback) {
                 traceCallback(
                         fmt::format("Try to read {}", file.generic_string()));
@@ -565,7 +570,7 @@ public:
 
     size_t get_max_memory() override {
         auto file = directory / "memory.max";
-        if (exists(file)) {
+        if (file_exists(file)) {
             if (traceCallback) {
                 traceCallback(
                         fmt::format("Try to read {}", file.generic_string()));
@@ -587,7 +592,7 @@ public:
 
     size_t get_current_memory() override {
         auto file = directory / "memory.current";
-        if (exists(file)) {
+        if (file_exists(file)) {
             if (traceCallback) {
                 traceCallback(
                         fmt::format("Try to read {}", file.generic_string()));
@@ -608,7 +613,7 @@ public:
 
     size_t get_current_cache_memory() override {
         auto fname = directory / "memory.stat";
-        if (exists(fname)) {
+        if (file_exists(fname)) {
             size_t cache = 0;
             cb::io::tokenizeFileLineByLine(fname, [&cache](const auto& parts) {
                 if (parts.size() > 1 && parts[0] == "file") {
@@ -624,7 +629,7 @@ public:
 
     size_t get_current_active_file_memory() override {
         auto fname = directory / "memory.stat";
-        if (exists(fname)) {
+        if (file_exists(fname)) {
             size_t activeFile = 0;
             cb::io::tokenizeFileLineByLine(
                     fname, [&activeFile](const auto& parts) {
@@ -641,7 +646,7 @@ public:
 
     size_t get_current_inactive_file_memory() override {
         auto fname = directory / "memory.stat";
-        if (exists(fname)) {
+        if (file_exists(fname)) {
             size_t inactiveFile = 0;
             cb::io::tokenizeFileLineByLine(
                     fname, [&inactiveFile](const auto& parts) {
@@ -676,7 +681,7 @@ public:
 protected:
     size_t get_available_cpu_count_from_quota() override {
         auto file = directory / "cpu.max";
-        if (exists(file)) {
+        if (file_exists(file)) {
             if (traceCallback) {
                 traceCallback(
                         fmt::format("Try to read {}", file.generic_string()));

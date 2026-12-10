@@ -12,6 +12,7 @@
 #include <unistd.h>
 #include <chrono>
 #include <cstdint>
+#include <filesystem>
 #include <functional>
 #include <memory>
 #include <string>
@@ -26,6 +27,15 @@ std::unique_ptr<ControlGroup> make_control_group(std::string root = "",
                                                  pid_t pid = getpid());
 
 void setTraceCallback(std::function<void(std::string_view)> cb);
+
+/**
+ * Check whether a filesystem path exists without throwing on permission or
+ * filesystem errors.
+ *
+ * @param path The path to check
+ * @return true if the path exists and no error occurred
+ */
+bool file_exists(const std::filesystem::path& path) noexcept;
 
 /**
  * Convert CPU ticks in USER_HZ units to microseconds without losing

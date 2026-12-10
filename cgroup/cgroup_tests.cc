@@ -14,6 +14,8 @@
 #include <folly/portability/GTest.h>
 #include <nlohmann/json.hpp>
 #include <filesystem>
+#include <string>
+#include <string_view>
 
 using namespace cb::cgroup;
 
@@ -486,4 +488,63 @@ TEST(CGroupHelpers, CalculateCpuQuotaPercent) {
     // the next whole percent (exact answer is 99)
     constexpr uint64_t odd_period = 10'000'000'000'000'000'099ULL;
     EXPECT_EQ(99, calculate_cpu_quota_percent(odd_period - 1, odd_period));
+}
+
+namespace {
+/**
+ * RAII wrapper for a uniquely named directory below the system temp
+ * directory. The destructor restores owner permissions on the directory
+ * (tests may revoke them) before removing it, so the directory is cleaned
+ * up even if a test fails or throws part way through.
+ */
+class TempDirectory {
+public:
+    explicit TempDirectory(std::string_view prefix)
+        : directory(std::filesystem::temp_directory_path() /
+                    (std::string(prefix) + "_" + std::to_string(getpid()))) {
+        remove();
+        std::filesystem::create_directories(directory);
+    }
+
+    TempDirectory(const TempDirectory&) = delete;
+    TempDirectory& operator=(const TempDirectory&) = delete;
+
+    ~TempDirectory() {
+        remove();
+    }
+
+    const std::filesystem::path& path() const {
+        return directory;
+    }
+
+private:
+    /** Restore owner permissions and remove the directory, ignoring errors */
+    void remove() noexcept {
+        std::error_code ec;
+        std::filesystem::permissions(directory,
+                                     std::filesystem::perms::owner_all,
+                                     std::filesystem::perm_options::replace,
+                                     ec);
+        std::filesystem::remove_all(directory, ec);
+    }
+
+    std::filesystem::path directory;
+};
+} // namespace
+
+TEST(CGroupHelpers, FileExistsNoThrow) {
+    using cb::cgroup::priv::file_exists;
+    const auto existing = std::filesystem::path(SOURCE_ROOT) / "test" / "v2" /
+                          "proc" / "mounts";
+    EXPECT_TRUE(file_exists(existing));
+    EXPECT_FALSE(file_exists(existing / "nonexistent_child"));
+
+    if (geteuid() != 0) {
+        TempDirectory tmp_dir("cgroup_exists_test");
+        std::filesystem::permissions(tmp_dir.path(),
+                                     std::filesystem::perms::none,
+                                     std::filesystem::perm_options::replace);
+        EXPECT_NO_THROW(
+                EXPECT_FALSE(file_exists(tmp_dir.path() / "blocked_file")));
+    }
 }
