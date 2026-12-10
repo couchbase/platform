@@ -96,7 +96,16 @@ TEST_F(V1, TestCurrentInactiveFileMemory) {
 }
 
 TEST_F(V1, TestMemInfo) {
+    size_t memory_stat_reads = 0;
+    ControlGroup::setTraceCallback([&memory_stat_reads](std::string_view msg) {
+        if (msg.find("memory.stat") != std::string_view::npos) {
+            ++memory_stat_reads;
+        }
+    });
     auto meminfo = instance->get_mem_info();
+    ControlGroup::setTraceCallback({});
+
+    EXPECT_EQ(1, memory_stat_reads);
     EXPECT_EQ(17179869184, meminfo.max);
     EXPECT_EQ(6852075520, meminfo.current);
     EXPECT_EQ(5943459840, meminfo.cache);
@@ -220,7 +229,16 @@ TEST_F(V2, TestCurrentInactiveFileMemory) {
 }
 
 TEST_F(V2, TestMemInfo) {
+    size_t memory_stat_reads = 0;
+    ControlGroup::setTraceCallback([&memory_stat_reads](std::string_view msg) {
+        if (msg.find("memory.stat") != std::string_view::npos) {
+            ++memory_stat_reads;
+        }
+    });
     auto meminfo = instance->get_mem_info();
+    ControlGroup::setTraceCallback({});
+
+    EXPECT_EQ(1, memory_stat_reads);
     EXPECT_EQ(8589934592, meminfo.max);
     EXPECT_EQ(2766684160, meminfo.current);
     EXPECT_EQ(590389248, meminfo.cache);

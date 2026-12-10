@@ -132,7 +132,7 @@ public:
     virtual size_t get_current_inactive_file_memory() = 0;
 
     /// Get the memory information
-    MemInfo get_mem_info() {
+    virtual MemInfo get_mem_info() {
         return {get_max_memory(),
                 get_current_memory(),
                 get_current_cache_memory(),

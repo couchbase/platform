@@ -195,6 +195,86 @@ static std::optional<std::filesystem::path> find_cgroup_path(
     return {};
 }
 
+struct MemoryStatFields {
+    size_t cache = 0;
+    size_t active_file = 0;
+    size_t inactive_file = 0;
+};
+
+/**
+ * Tokenize a memory.stat file line by line (if it exists), emitting a trace
+ * message before reading it.
+ *
+ * @param file The memory.stat file to read
+ * @param callback Called for each line; return false to stop parsing
+ */
+static void tokenize_memory_stat(
+        const std::filesystem::path& file,
+        std::function<bool(const std::vector<std::string_view>&)> callback) {
+    if (!file_exists(file)) {
+        return;
+    }
+
+    if (traceCallback) {
+        traceCallback(fmt::format("Try to read {}", file.generic_string()));
+    }
+
+    cb::io::tokenizeFileLineByLine(file, std::move(callback));
+}
+
+/**
+ * Read the cache, active_file and inactive_file fields from memory.stat in
+ * a single pass, stopping as soon as all of them are found.
+ *
+ * @param file The memory.stat file to read
+ * @param cache_key The name of the cache field ("cache" for V1, "file" for
+ *                  V2)
+ * @return The fields found (missing fields are 0)
+ */
+static MemoryStatFields read_memory_stat(const std::filesystem::path& file,
+                                         std::string_view cache_key) {
+    MemoryStatFields fields;
+    bool found_cache = false;
+    bool found_active = false;
+    bool found_inactive = false;
+    tokenize_memory_stat(file, [&](const auto& parts) {
+        if (parts.size() > 1) {
+            if (!found_cache && parts[0] == cache_key) {
+                fields.cache = stouint64(parts[1]);
+                found_cache = true;
+            } else if (!found_active && parts[0] == "active_file") {
+                fields.active_file = stouint64(parts[1]);
+                found_active = true;
+            } else if (!found_inactive && parts[0] == "inactive_file") {
+                fields.inactive_file = stouint64(parts[1]);
+                found_inactive = true;
+            }
+        }
+        return !(found_cache && found_active && found_inactive);
+    });
+    return fields;
+}
+
+/**
+ * Read a single field from memory.stat, stopping as soon as it is found.
+ *
+ * @param file The memory.stat file to read
+ * @param key The name of the field to read
+ * @return The value of the field, or 0 if not found
+ */
+static size_t read_memory_stat_field(const std::filesystem::path& file,
+                                     std::string_view key) {
+    size_t value = 0;
+    tokenize_memory_stat(file, [&value, key](const auto& parts) {
+        if (parts.size() > 1 && parts[0] == key) {
+            value = stouint64(parts[1]);
+            return false;
+        }
+        return true;
+    });
+    return value;
+}
+
 class ControlGroupV1 : public ControlGroup {
 public:
     ControlGroupV1(std::filesystem::path root) : ControlGroup(root) {
@@ -385,62 +465,32 @@ public:
         if (!memory) {
             return 0;
         }
-
-        auto fname = *memory / "memory.stat";
-        if (file_exists(fname)) {
-            size_t cache = 0;
-            cb::io::tokenizeFileLineByLine(fname, [&cache](const auto& parts) {
-                if (parts.size() > 1 && parts[0] == "cache") {
-                    cache = stouint64(parts[1]);
-                }
-                return true;
-            });
-            return cache;
-        }
-
-        return 0;
+        return read_memory_stat_field(*memory / "memory.stat", "cache");
     }
 
     size_t get_current_active_file_memory() override {
         if (!memory) {
             return 0;
         }
-
-        auto fname = *memory / "memory.stat";
-        if (file_exists(fname)) {
-            size_t activeFile = 0;
-            cb::io::tokenizeFileLineByLine(
-                    fname, [&activeFile](const auto& parts) {
-                        if (parts.size() > 1 && parts[0] == "active_file") {
-                            activeFile = stouint64(parts[1]);
-                        }
-                        return true;
-                    });
-            return activeFile;
-        }
-
-        return 0;
+        return read_memory_stat_field(*memory / "memory.stat", "active_file");
     }
 
     size_t get_current_inactive_file_memory() override {
         if (!memory) {
             return 0;
         }
+        return read_memory_stat_field(*memory / "memory.stat", "inactive_file");
+    }
 
-        auto fname = *memory / "memory.stat";
-        if (file_exists(fname)) {
-            size_t inactiveFile = 0;
-            cb::io::tokenizeFileLineByLine(
-                    fname, [&inactiveFile](const auto& parts) {
-                        if (parts.size() > 1 && parts[0] == "inactive_file") {
-                            inactiveFile = stouint64(parts[1]);
-                        }
-                        return true;
-                    });
-            return inactiveFile;
-        }
-
-        return 0;
+    MemInfo get_mem_info() override {
+        const auto stat =
+                memory ? read_memory_stat(*memory / "memory.stat", "cache")
+                       : MemoryStatFields{};
+        return {get_max_memory(),
+                get_current_memory(),
+                stat.cache,
+                stat.active_file,
+                stat.inactive_file};
     }
 
     std::optional<PressureData> get_pressure_data(PressureType type) override {
@@ -610,53 +660,25 @@ public:
     }
 
     size_t get_current_cache_memory() override {
-        auto fname = directory / "memory.stat";
-        if (file_exists(fname)) {
-            size_t cache = 0;
-            cb::io::tokenizeFileLineByLine(fname, [&cache](const auto& parts) {
-                if (parts.size() > 1 && parts[0] == "file") {
-                    cache = stouint64(parts[1]);
-                }
-                return true;
-            });
-            return cache;
-        }
-
-        return 0;
+        return read_memory_stat_field(directory / "memory.stat", "file");
     }
 
     size_t get_current_active_file_memory() override {
-        auto fname = directory / "memory.stat";
-        if (file_exists(fname)) {
-            size_t activeFile = 0;
-            cb::io::tokenizeFileLineByLine(
-                    fname, [&activeFile](const auto& parts) {
-                        if (parts.size() > 1 && parts[0] == "active_file") {
-                            activeFile = stouint64(parts[1]);
-                        }
-                        return true;
-                    });
-            return activeFile;
-        }
-
-        return 0;
+        return read_memory_stat_field(directory / "memory.stat", "active_file");
     }
 
     size_t get_current_inactive_file_memory() override {
-        auto fname = directory / "memory.stat";
-        if (file_exists(fname)) {
-            size_t inactiveFile = 0;
-            cb::io::tokenizeFileLineByLine(
-                    fname, [&inactiveFile](const auto& parts) {
-                        if (parts.size() > 1 && parts[0] == "inactive_file") {
-                            inactiveFile = stouint64(parts[1]);
-                        }
-                        return true;
-                    });
-            return inactiveFile;
-        }
+        return read_memory_stat_field(directory / "memory.stat",
+                                      "inactive_file");
+    }
 
-        return 0;
+    MemInfo get_mem_info() override {
+        const auto stat = read_memory_stat(directory / "memory.stat", "file");
+        return {get_max_memory(),
+                get_current_memory(),
+                stat.cache,
+                stat.active_file,
+                stat.inactive_file};
     }
 
     std::optional<PressureData> get_pressure_data(PressureType type) override {
