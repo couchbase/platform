@@ -154,17 +154,15 @@ static bool search_file(pid_t pid, const std::filesystem::path& file) {
  * @param root the root directory to search in
  * @param pid the pid to search for
  * @return the path to where I found the pid registered
- * @thros std::system_error for io errors
+ * @throws std::system_error for io errors
  */
 static std::optional<std::filesystem::path> find_cgroup_path(
         const std::filesystem::path& root, pid_t pid) {
     if (traceCallback) {
-        traceCallback(fmt::format("Try to locate my pid ({}) in in {}",
-                                  pid,
-                                  root.generic_string()));
+        traceCallback(fmt::format(
+                "Try to locate my pid ({}) in {}", pid, root.generic_string()));
     }
 
-    std::vector<std::filesystem::path> ret;
     std::deque<std::filesystem::path> paths;
     paths.push_back(root);
     while (!paths.empty()) {
@@ -182,10 +180,10 @@ static std::optional<std::filesystem::path> find_cgroup_path(
             }
 
             std::error_code ec;
-            for (const auto& p :
+            for (const auto& entry :
                  std::filesystem::directory_iterator(path, ec)) {
-                if (is_directory(p, ec) && !is_symlink(p, ec)) {
-                    paths.push_back(p.path());
+                if (is_directory(entry, ec) && !is_symlink(entry, ec)) {
+                    paths.push_back(entry.path());
                 }
             }
         }
